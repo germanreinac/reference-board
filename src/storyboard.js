@@ -57,6 +57,14 @@ export class Storyboards {
     try { this.layoutAll(); } finally { this._board = prev; }
   }
 
+  // Some storyboards of a board were changed, added or removed on another computer.
+  redraw(b, ids) {
+    const prev = this._board;
+    this._board = b;
+    try { for (const id of ids) { this.clearDrawn(id); const sb = this.find(id); if (sb) this.layoutFrom(sb); } } finally { this._board = prev; }
+    if (this.open && ids.has(this.open.id)) { const now = this.find(this.open.id); if (now) { this.open = now; this.renderEditor(); } else this.close(); }
+  }
+
   // Its pages were dragged somewhere: it lives there now (one undo step).
   moved(ids) {
     for (const id of ids) {

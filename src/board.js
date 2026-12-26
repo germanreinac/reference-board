@@ -21,12 +21,14 @@ export const LEVELS = {
   caption: { label: 'Caption', size: 0.78, weight: 400 },
 };
 
-let nextId = 1;
-function takeId(id) {
-  if (id === undefined || id === null) return nextId++;
-  nextId = Math.max(nextId, id + 1);
-  return id;
+// Every new thing gets a number no other computer will use: the time (in milliseconds)
+// followed by a few random digits. So the same board can be worked on in two places.
+let lastId = 0;
+export function newThingId() {
+  lastId = Math.max(lastId + 1, (Date.now() - 1.7e12) * 8192 + Math.floor(Math.random() * 8192));
+  return lastId;
 }
+const takeId = (id) => (id === undefined || id === null ? newThingId() : id);
 
 // How pen strokes are shaped. Pressure changes the width; with a mouse the
 // speed of the stroke stands in for pressure.
@@ -86,6 +88,7 @@ export class Board {
     this.frames = [];      // frames, in the order they were made
     this.ink = 0xffffff;   // the colour frame outlines and titles are drawn in (changes with the theme)
     this.palettes = [];    // colour sets kept with the board: [{ id, name, colours: ['#rrggbb'…] }]
+    this.lost = [];        // images whose picture couldn't be loaded: [{ at: place in the stack, data }]
     this.storyboards = []; // storyboards (src/storyboard.js); their pages and texts are drawn from these
     this.selection = [];   // the images and notes that are selected
     this.marquee = null;   // the selection box being dragged: { x0, y0, x1, y1 } in board units
@@ -1310,6 +1313,7 @@ export class Board {
     this.clearFx();
     this.palettes = [];
     this.storyboards = [];
+    this.lost = [];
     for (const item of [...this.items]) this.remove(item);
     for (const note of [...this.notes]) this.remove(note);
     for (const shape of [...this.shapes]) this.remove(shape);
@@ -1543,7 +1547,20 @@ export class Board {
       frames: this.frames.filter((f) => !f.sbGen).map((f) => this.frameJSON(f)),
       palettes: this.palettes,
       storyboards: this.storyboards,
+      lost: this.lost,
     };
+  }
+
+  // Put a kind's things in the order of their z (a Map key -> number); the ones without
+  // stay next to their neighbour.
+  sortBy(kind, z) {
+    const list = this.listOf(kind);
+    let prev = -Infinity;
+    const at = new Map(list.map((x) => { prev = z.get(`${kind}:${x.id}`) ?? prev; return [x, prev]; }));
+    const next = [...list].sort((a, b) => at.get(a) - at.get(b));
+    if (next.every((x, i) => x === list[i])) return;
+    list.splice(0, list.length, ...next);
+    for (const x of next) { const s = x.sprite || x.graphics; s.parent.addChild(s); }
   }
 }
 

@@ -27,12 +27,14 @@ TYPE_FOR_EXT.jpeg = 'image/jpeg';
 // A plain description of the board: images (without their pixels), pen strokes,
 // notes and the pane layout.
 export function describeBoard(board, layout) {
-  const { items, strokes, notes, shapes, frames, palettes, storyboards } = board.toJSON();
+  const { items, strokes, notes, shapes, frames, palettes, storyboards, lost } = board.toJSON();
   const withFiles = items.map((d, i) => {
     const blob = board.items[i].blob;
     const ext = EXT_FOR_TYPE[blob?.type] || 'png';
     return { ...d, file: `images/${d.id}.${ext}` };
   });
+  // (Images whose picture couldn't be loaded stay part of the board, in their place.)
+  for (const { at, data } of lost || []) withFiles.splice(Math.min(at, withFiles.length), 0, data);
   return { format: FORMAT, version: VERSION, items: withFiles, strokes, notes, shapes, frames, palettes, storyboards, layout: layout.toJSON() };
 }
 
@@ -297,12 +299,24 @@ async function allOf(storeName, boardId) {
   });
 }
 
+// The cloud (src/cloud.js) wants to know when a picture is saved here.
+export const imageSaved = { tell: null };
+
 export const store = {
   // Your boards (not the ones in the trash).
   listBoards: async () => (await run('boards', 'readonly', (tx) => tx.objectStore('boards').getAll())).filter((b) => !b.trashed),
   // Boards in the trash: deleted, but kept for 30 days in case you want them back.
   listTrashed: async () => (await run('boards', 'readonly', (tx) => tx.objectStore('boards').getAll())).filter((b) => b.trashed),
   getBoard: (id) => run('boards', 'readonly', (tx) => tx.objectStore('boards').get(id)),
+  // Read a board, change it and write it back in one step, so nothing saved in between is
+  // lost. `change(record)` returns the new record, or undefined to leave it alone.
+  updateBoard: (id, change) => run('boards', 'readwrite', (tx) => {
+    const os = tx.objectStore('boards'), req = os.get(id);
+    req.onsuccess = () => {
+      try { const next = change(req.result); if (next) os.put(next); } catch (err) { console.error(err); tx.abort(); }
+    };
+    return req;
+  }),
   putBoard: (record) => run('boards', 'readwrite', (tx) => tx.objectStore('boards').put(record)),
   // Delete a board with all its images and its preview.
   deleteBoard: (id) => run(['boards', 'images', 'thumbs', 'previews', 'sketches'], 'readwrite', (tx) => {
@@ -319,10 +333,16 @@ export const store = {
     for (const name of ['images', 'previews', 'sketches']) tx.objectStore(name).delete(imagesOf(id));
   }),
   // Images are kept exactly as they came in (full size, never re-compressed).
-  saveImage: (boardId, imageId, blob) => run(['images', 'previews'], 'readwrite', (tx) => {
-    tx.objectStore('previews').delete(`${boardId}/${imageId}`);
-    return tx.objectStore('images').put(blob, `${boardId}/${imageId}`);
-  }),
+  saveImage: async (boardId, imageId, blob, { quiet = false } = {}) => {
+    if (!quiet) await imageSaved.tell?.(boardId, imageId);
+    await run(['images', 'previews'], 'readwrite', (tx) => {
+      tx.objectStore('previews').delete(`${boardId}/${imageId}`);
+      return tx.objectStore('images').put(blob, `${boardId}/${imageId}`);
+    });
+    if (!quiet) await imageSaved.tell?.(boardId, imageId);
+  },
+  // Which pictures of a board are here.
+  imageKeys: async (boardId) => new Set((await run('images', 'readonly', (tx) => tx.objectStore('images').getAllKeys(imagesOf(boardId)))).map((k) => String(k).slice(boardId.length + 1))),
   deleteImage: (boardId, imageId) => run(['images', 'previews'], 'readwrite', (tx) => {
     tx.objectStore('previews').delete(`${boardId}/${imageId}`);
     return tx.objectStore('images').delete(`${boardId}/${imageId}`);

@@ -2309,6 +2309,9 @@ body :is(.cs-panel button, .cs-modes, .mini-dialog button, .mini-dialog select, 
 #selection-bar, #toolbar, #studio-dock, #board-bar .tab { border-radius: var(--blob); }
 
 /* Before connecting Google Drive: what it does and doesn't do */
+.cloud-sign form { display: flex; gap: 8px; }
+.cloud-sign input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--panel-border); background: var(--input); color: var(--text-strong); font: inherit; }
+.cloud-sign [role="status"]:empty { display: none; }
 .mini-dialog.drive-explain { width: min(460px, calc(100vw - 32px)); gap: 12px; }
 .drive-explain h3 { font: 700 17px var(--font-second); }
 .drive-explain p { font-size: 13px; }

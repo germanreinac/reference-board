@@ -7,11 +7,12 @@
 // so the browser's Back button and bookmarks just work.
 
 import { Application, Graphics } from '../vendor/pixi.min.mjs';
-import { Board, BOX_SHAPES } from './board.js';
+import { Board, BOX_SHAPES, newThingId } from './board.js';
 import { Camera } from './camera.js';
 import { openCompare, compareOpen } from './compare.js';
 import { motionOn, setMotion, averageColour, ripple } from './liquid.js';
 import * as drive from './drive.js';
+import * as cloud from './cloud.js';
 import { Layout } from './layout.js';
 import { Viewports } from './viewports.js';
 import { Home } from './home.js';
@@ -40,6 +41,9 @@ import {
   pickSaveLocation, ensureWritePermission, writeToHandle, pickBoardToOpen, downloadBlob,
   store, newBoardId, askToKeepStorage, storageIsKept, packBackup, unpackBackup, isBackupFile, BACKUP_EXT,
 } from './storage.js';
+
+// Coming back from signing in to the cloud? (Before anything reads the address.)
+const cameBack = cloud.finishSignIn();
 
 loadTheme();
 const BOARD_COLOUR = themeColours().board;
@@ -228,7 +232,7 @@ function updateTitle() {
 function makeDoc(meta) {
   const b = new Board();
   b.setInk(themeInk());
-  return { meta, board: b, history: new History(() => updateHistoryButtons()), thumbStale: false, layoutJSON: null };
+  return { meta, board: b, history: new History(() => updateHistoryButtons()), thumbStale: false, layoutJSON: null, loaded: false, leaving: false, mine: true, letGo: null };
 }
 
 // The doc a board pane shows (null for tool panes).
@@ -296,6 +300,8 @@ async function saveNow({ thumb = false } = {}) {
     const due = thumb || Date.now() - lastThumb > 10000;
     if (due) lastThumb = Date.now();
     for (const d of [...docs.values()]) {
+      // (Not while it's still loading; nor when another tab has it, which would undo that tab's work.)
+      if (!d.loaded || (!d.mine && cloud.signedIn())) continue;
       const lay = d === mainDoc ? layout() : { toJSON: () => d.layoutJSON };
       await store.putBoard({ ...d.meta, board: describeBoard(d.board, lay) });
       if (d.thumbStale && due) {
@@ -2317,7 +2323,8 @@ async function loadBoard(data, getBlob, board, { withLayout = true, boardId = nu
     let missing = 0;
     items.forEach((item, i) => {
       const p = pictures[i];
-      if (!p) { missing++; return; }
+      // Its picture isn't here: it isn't shown, but it stays part of the board.
+      if (!p) { missing++; board.lost.push({ at: i, data: item }); return; }
       const added = board.addImage(p.bitmap, item.x, item.y, { ...item, blob: blobs[i], fullWidth: p.fullWidth, fullHeight: p.fullHeight });
       added.preview = p.preview || null;
       if (p.remember) rememberPreview(boardId, added, p.preview);
@@ -2335,7 +2342,7 @@ async function loadBoard(data, getBlob, board, { withLayout = true, boardId = nu
       .then(() => { board.relayoutNotes(); board.frames.forEach((f) => board.drawFrame(f)); requestRender(); });
     board.selected = null;
     if (withLayout) viewports.setLayout(data?.layout ? Layout.fromJSON(data.layout) : new Layout());
-    if (missing) toast(`${missing} image${missing > 1 ? 's' : ''} couldn't be loaded.`);
+    if (missing) toast(cloud.signedIn() ? `${missing} image${missing > 1 ? 's are' : ' is'} still on the way.` : `${missing} image${missing > 1 ? 's' : ''} couldn't be loaded. ${missing > 1 ? 'They stay' : 'It stays'} part of the board.`, 4000);
   } finally {
     loading = false;
     hideProgress();
@@ -2343,23 +2350,31 @@ async function loadBoard(data, getBlob, board, { withLayout = true, boardId = nu
 }
 
 async function openBoardById(id) {
-  const record = await store.getBoard(id);
-  if (!record) {
+  let data = null, doc = null;
+  await cloud.holdBoard(id, async () => {
+    const record = await store.getBoard(id);
+    if (!record) return;
+    const { board: saved, ...meta } = record;
+    data = saved;
+    applyLook(meta.look || defaultLook());
+    doc = makeDoc(meta);
+    await claim(doc);
+    docs.set(id, doc);
+    mainDoc = doc;
+    activeDoc = null;
+    activate(doc);
+    // (All its images and previews are fetched from storage in two goes, not one by one.)
+    const [files, previews] = await Promise.all([store.loadImages(id), store.loadPreviews(id)]);
+    await loadBoard(data, (item) => files.get(String(item.id)), doc.board, { boardId: id, previews });
+    await upgradeOldSketches(id, doc.board);
+    doc.loaded = true;
+    await cloud.opened(id, record, describeDoc(doc)).catch((err) => console.warn('Cloud', err));
+  });
+  if (!doc) {
     toast('That board no longer exists.');
     location.hash = '#/';
     return;
   }
-  const { board: data, ...meta } = record;
-  applyLook(meta.look || defaultLook());
-  const doc = makeDoc(meta);
-  docs.set(id, doc);
-  mainDoc = doc;
-  activeDoc = null;
-  activate(doc);
-  // (All its images and previews are fetched from storage in two goes, not one by one.)
-  const [files, previews] = await Promise.all([store.loadImages(id), store.loadPreviews(id)]);
-  await loadBoard(data, (item) => files.get(String(item.id)), doc.board, { boardId: id, previews });
-  await upgradeOldSketches(id, doc.board);
   // Boards opened from a file, or from the first version, may not have a preview yet.
   doc.thumbStale = !doc.board.isEmpty() && !(await store.loadThumb(id).catch(() => null));
   const waiting = data?.incoming;
@@ -2376,17 +2391,47 @@ async function openBoardById(id) {
   await placeIncoming(doc, waiting);
 }
 
+// An open board as a record, exactly as it is now.
+const layoutOf = (d) => (d === mainDoc ? layout() : { toJSON: () => d.layoutJSON });
+const describeDoc = (d) => JSON.parse(JSON.stringify({ ...d.meta, handle: null, board: describeBoard(d.board, layoutOf(d)) }));
+
+// With the cloud on, a board is looked after by one tab at a time.
+function claim(doc) {
+  if (!cloud.available()) return Promise.resolve();
+  return new Promise((ready) => {
+    navigator.locks.request(`melti-open-${doc.meta.id}`, { ifAvailable: true }, (lock) => {
+      doc.mine = !!lock;
+      if (!lock && cloud.signedIn()) toast('This board is already open in another tab. Carry on there: changes made here aren\'t saved.', 9000);
+      ready();
+      return lock ? new Promise((free) => { doc.letGo = free; }) : undefined;
+    });
+  });
+}
+// Before letting boards go: wait for any change from the cloud that's being put on them.
+async function settleDocs(list) {
+  if (!cloud.signedIn()) return;
+  for (const d of list) { d.leaving = true; await cloud.holdBoard(d.meta.id, () => {}); }
+}
+
 // Load a board to show in a pane next to the main one. Returns its doc, or null if it's gone.
 async function loadOtherBoard(id) {
   if (docs.has(id)) return docs.get(id);
-  const record = await store.getBoard(id);
-  if (!record || record.offloaded) return null;   // (gone, or kept only in Google Drive)
-  const { board: data, ...meta } = record;
-  const doc = makeDoc(meta);
-  doc.layoutJSON = data?.layout || null;
-  docs.set(id, doc);
-  const [files, previews] = await Promise.all([store.loadImages(id), store.loadPreviews(id)]);
-  await loadBoard(data, (item) => files.get(String(item.id)), doc.board, { withLayout: false, boardId: id, previews });
+  let data = null, doc = null;
+  await cloud.holdBoard(id, async () => {
+    const record = await store.getBoard(id);
+    if (!record || record.offloaded) return;   // (gone, or its pictures aren't on this computer)
+    const { board: saved, ...meta } = record;
+    data = saved;
+    doc = makeDoc(meta);
+    await claim(doc);
+    doc.layoutJSON = data?.layout || null;
+    docs.set(id, doc);
+    const [files, previews] = await Promise.all([store.loadImages(id), store.loadPreviews(id)]);
+    await loadBoard(data, (item) => files.get(String(item.id)), doc.board, { withLayout: false, boardId: id, previews });
+    doc.loaded = true;
+    await cloud.opened(id, record, describeDoc(doc)).catch((err) => console.warn('Cloud', err));
+  });
+  if (!doc) return null;
   doc.thumbStale = !doc.board.isEmpty() && !(await store.loadThumb(id).catch(() => null));
   if (data?.incoming?.length) setTimeout(() => placeIncoming(doc, data.incoming), 0);
   return doc;
@@ -2397,8 +2442,10 @@ async function releaseUnusedBoards() {
   const shown = new Set(layout().panes().filter((p) => p.type === 'board').map((p) => p.boardId).filter(Boolean));
   const unused = [...docs].filter(([id, d]) => d !== mainDoc && !shown.has(id));
   if (!unused.length) return;
+  await settleDocs(unused.map(([, d]) => d));
   await saveNow();
   for (const [id, d] of unused) {
+    d.letGo?.();
     if (activeDoc === d) activate(mainDoc);
     d.board.clear();
     docs.delete(id);
@@ -2425,8 +2472,9 @@ async function showBoardInPane(pane, id) {
 async function leaveBoard() {
   if (!mainDoc) return;
   noteEditor.finish();
+  await settleDocs([...docs.values()]);
   await saveNow({ thumb: true });
-  for (const d of docs.values()) d.board.clear();
+  for (const d of docs.values()) { d.board.clear(); d.letGo?.(); }
   docs.clear();
   mainDoc = activeDoc = current = null;
   board = new Board();
@@ -2525,9 +2573,6 @@ const openBoard = (id) => { location.hash = `#/board/${id}`; };
 async function openBoardNow(id) {
   openBoard(id);
   await route();
-announceBoards();
-updateDriveButton();
-syncNow();
 }
 
 // "Untitled board", "Untitled board 2", ...
@@ -2565,8 +2610,7 @@ async function renameBoard(id, name) {
     if (doc === mainDoc) showBoardLink();
     return;
   }
-  const record = await store.getBoard(id);
-  if (record) await store.putBoard({ ...record, name, changed: Date.now() });
+  await store.updateBoard(id, (record) => record && { ...record, name, changed: Date.now() });
   syncSoon();
 }
 
@@ -2579,9 +2623,8 @@ async function deleteBoards(ids) {
   const what = records.length === 1 ? `"${records[0].name}"` : `these ${records.length} boards`;
   if (!confirm(`Delete ${what}?\n\nIt goes to the trash, where you can bring it back for ${TRASH_DAYS} days.`)) return false;
   for (const rec of records) {
-    drive.removeBoard(rec);
-    const { drive: gone, ...rest } = rec;   // (restoring it uploads it afresh)
-    await store.putBoard({ ...rest, trashed: Date.now() });
+    if (!cloud.signedIn()) drive.removeBoard(rec);
+    await store.updateBoard(rec.id, (now) => { const { drive: gone, ...rest } = now || rec; return { ...rest, trashed: Date.now(), changed: Date.now() }; });   // (restoring it uploads it afresh)
   }
   const gone = new Set(records.map((r) => r.id));
   tabIds = tabIds.filter((t) => !gone.has(t));
@@ -2594,10 +2637,7 @@ async function deleteBoards(ids) {
 }
 async function restoreBoards(ids) {
   for (const id of ids) {
-    const rec = await store.getBoard(id);
-    if (!rec?.trashed) continue;
-    const { trashed, ...rest } = rec;
-    await store.putBoard({ ...rest, changed: Date.now() });
+    await store.updateBoard(id, (rec) => { if (!rec?.trashed) return undefined; const { trashed, ...rest } = rec; return { ...rest, changed: Date.now() }; });
   }
   announceBoards();
   await home.refresh();
@@ -2609,7 +2649,7 @@ async function purgeBoards(ids, { ask = true } = {}) {
   if (!records.length) return false;
   const what = records.length === 1 ? `"${records[0].name}"` : `these ${records.length} boards`;
   if (ask && !confirm(`Delete ${what} for good? This can't be undone.`)) return false;
-  for (const rec of records) { drive.markGone(rec.id); await store.deleteBoard(rec.id); }
+  for (const rec of records) { if (!cloud.signedIn()) drive.markGone(rec.id); await store.deleteBoard(rec.id); await cloud.forget(rec.id); }
   await home.refresh();
   syncSoon();
   return true;
@@ -2624,11 +2664,14 @@ async function arrangeBoards(ids, group, ordered) {
     if (!rec) continue;
     const moved = ids.includes(id) && (rec.group || '') !== group;
     if (rec.order === i && !moved) continue;
-    const next = { ...rec, order: i, ...(moved ? { changed: now } : {}) };
-    if (moved) { if (group) next.group = group; else delete next.group; }
-    await store.putBoard(next);
+    await store.updateBoard(id, (latest) => {
+      if (!latest) return undefined;
+      const next = { ...latest, order: i, changed: now };
+      if (moved) { if (group) next.group = group; else delete next.group; }
+      return next;
+    });
     const doc = docs.get(id);
-    if (doc) { doc.meta.order = i; if (moved) { doc.meta.group = group || undefined; doc.meta.changed = now; } }
+    if (doc) { doc.meta.order = i; doc.meta.changed = now; if (moved) doc.meta.group = group || undefined; }
   }
   announceBoards();
   await home.refresh();
@@ -2641,7 +2684,9 @@ async function setBoardsGroup(ids, group) {
   for (const id of ids) {
     const rec = await store.getBoard(id);
     if (!rec || (rec.group || '') === group) continue;
-    await store.putBoard({ ...rec, group, changed: now });
+    await store.updateBoard(id, (latest) => latest && { ...latest, group, changed: now });
+    const doc = docs.get(id);
+    if (doc) { doc.meta.group = group || undefined; doc.meta.changed = now; }
   }
   await home.refresh();
   syncSoon();
@@ -2832,6 +2877,7 @@ let driveProgress = '';
 const sizeText = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
 
 async function offloadBoard(id) {
+  if (cloud.signedIn()) return offloadToCloud(id);
   if (!drive.isConnected()) { toast('Connect Google Drive first (the Google Drive button, top right): the board has to be safely there before it can be removed from this computer.', 6000); return; }
   if (docs.has(id)) { toast('Close this board first.'); return; }
   toast('Checking that everything is in Google Drive…', 60000);
@@ -2857,6 +2903,20 @@ async function offloadBoard(id) {
 // Opening a board that was removed from this computer: get its pictures back first.
 // Returns true when it's ready to open.
 async function bringBoardBack(rec) {
+  if (cloud.signedIn()) {
+    toast(`Getting "${rec.name}"…`, 600000);
+    const r = await cloud.getPictures(rec.id, (done, total) => { if (done % 5 === 0 || done === total) toast(`Getting "${rec.name}"… ${done} of ${total}`, 600000); });
+    const here = await store.imageKeys(rec.id);
+    const items = rec.board?.items || [];
+    const absent = items.filter((i) => !here.has(String(i.id))).length;
+    // (A board whose pictures were only ever in Google Drive: get them from there, below.)
+    if (!absent || !drive.isConnected()) {
+      if (absent && absent === items.length) { toast(r.failed ? `Couldn't get "${rec.name}". Check your internet connection and try again.` : `The pictures of "${rec.name}" are only in Google Drive. Connect Drive to bring them back.`, 6000); return false; }
+      await store.updateBoard(rec.id, (now) => now && { ...now, offloaded: false });
+      toast(absent ? `${absent} image${absent > 1 ? 's' : ''} couldn't be downloaded yet.` : `"${rec.name}" is back on this computer.`, 2500);
+      return true;
+    }
+  }
   if (!drive.isConnected()) { toast(`"${rec.name}" is kept in Google Drive. Connect Google Drive (top right) to open it.`, 6000); return false; }
   try {
     toast(`Getting "${rec.name}" from Google Drive…`, 600000);
@@ -2869,6 +2929,24 @@ async function bringBoardBack(rec) {
     toast(err.message === 'reconnect' ? `Google Drive needs you to sign in again (the Google Drive button, top right) to open "${rec.name}".` : `Couldn't get "${rec.name}" from Google Drive. Check your internet connection and try again.`, 6000);
     return false;
   }
+}
+
+async function offloadToCloud(id) {
+  if (docs.has(id)) { toast('Close this board first.'); return; }
+  toast('Checking that everything is in the cloud…', 60000);
+  await cloud.sync();
+  const rec = await store.getBoard(id);
+  if (!rec) return;
+  if (!(await cloud.safe(id))) { toast("This board isn't fully in the cloud yet, so it's staying here. Try again in a moment.", 5000); return; }
+  const bytes = [...(await store.loadImages(id)).values()].reduce((a, b) => a + (b?.size || 0), 0);
+  toastEl.classList.remove('show');
+  if (!confirm(`Remove the pictures of "${rec.name}" from this computer?\n\nThis frees about ${sizeText(bytes)}. The board stays safe in the cloud and in your list, and downloads again when you open it.`)) return;
+  await store.updateBoard(id, (now) => now && { ...now, offloaded: true });
+  await store.deleteBoardFiles(id);
+  tabIds = tabIds.filter((t) => t !== id);
+  saveTabs();
+  await home.refresh();
+  toast(`Freed about ${sizeText(bytes)}. "${rec.name}" is in the cloud.`, 4000);
 }
 
 const driveHooks = {
@@ -2897,17 +2975,21 @@ window.addEventListener('drive-updated', (e) => {
 });
 
 function syncNow() {
+  // With Melti's cloud on, Drive rests: its copy stays there as it is, and nothing from it
+  // can overwrite a board.
+  if (cloud.signedIn()) return mode === 'add' ? Promise.resolve() : cloud.sync();
   if (!drive.isConnected() || mode === 'add') return Promise.resolve();
   return drive.sync(driveHooks);
 }
 let syncTimer;
 function syncSoon() {
+  if (cloud.signedIn()) { cloud.soon(); return; }
   if (!drive.isConnected()) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(syncNow, 15000);
 }
-setInterval(syncNow, 180000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
+setInterval(() => { if (!cloud.signedIn()) syncNow(); }, 180000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !cloud.signedIn()) syncNow(); });
 
 // Before Google's own permission window: say plainly what connecting does and doesn't do.
 // Shown the first time only (reconnecting later goes straight to Google).
@@ -2951,6 +3033,7 @@ async function connectDrive() {
 }
 
 function updateDriveButton() {
+  if (cloud.available()) { updateCloudButton(); return; }
   for (const el of document.querySelectorAll('.drive-status')) {
     el.dataset.state = drive.isConnected() ? (drive.needsReconnect() && driveState !== 'syncing' ? 'reconnect' : driveState) : 'off';
     const mins = lastSynced ? Math.round((Date.now() - lastSynced) / 60000) : null;
@@ -2966,6 +3049,7 @@ function updateDriveButton() {
 }
 
 function driveMenu(x, y) {
+  if (cloud.available()) { cloudMenu(x, y); return; }
   if (!drive.isConnected()) {
     showMenu(x, y, [
       { label: 'Connect Google Drive…', action: connectDrive },
@@ -2989,12 +3073,177 @@ function driveMenu(x, y) {
 }
 for (const el of document.querySelectorAll('.drive-status')) {
   el.addEventListener('click', (e) => {
-    if (drive.isConnected() && (drive.needsReconnect() || driveState === 'reconnect')) { connectDrive(); return; }
+    if (!cloud.available() && drive.isConnected() && (drive.needsReconnect() || driveState === 'reconnect')) { connectDrive(); return; }
     const r = e.currentTarget.getBoundingClientRect();
     driveMenu(Math.max(8, r.right - 260), r.bottom + 4);
   });
 }
 setInterval(updateDriveButton, 30000);
+
+// ---------- Melti's cloud ----------
+//
+// The same boards on every computer you sign in on (see src/cloud.js). Shown only once
+// src/cloud-config.js says where the cloud is.
+
+let cloudState = 'idle', cloudProblem = '';
+
+// Put changes from another computer on a board that's on screen.
+function applyLive(id, result, things, pictures, when) {
+  const doc = docs.get(id);
+  const b = doc.board;
+  const chosen = b.selection.map((x) => `${x.kind}:${x.id}`);
+  const stories = new Set();
+  const z = new Map([...things].map(([k, d]) => [k, d.z]));
+  const take = (key) => {
+    const [kind, raw] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+    if (kind === 'palette') b.palettes = b.palettes.filter((p) => String(p.id) !== raw);
+    else if (kind === 'story') { stories.add(raw); b.storyboards = b.storyboards.filter((s) => String(s.id) !== raw); }
+    else {
+      b.lost = b.lost.filter((l) => kind !== 'image' || String(l.data.id) !== raw);
+      const x = b.listOf(kind).find((o) => String(o.id) === raw);
+      if (x) { if (kind === 'stroke') b.removeStroke(x); else b.remove(x); }
+    }
+  };
+  for (const key of result.remove) { take(key); z.delete(key); }
+  for (const [key, data] of result.set) {
+    if (key === 'meta') {
+      for (const k of ['name', 'group', 'look', 'order', 'trashed']) { if (data[k] === undefined) { if (k !== 'name') delete doc.meta[k]; } else doc.meta[k] = data[k]; }
+      if (doc === mainDoc) applyLook(doc.meta.look || defaultLook());
+      continue;
+    }
+    const kind = key.slice(0, key.indexOf(':'));
+    z.set(key, data.z);
+    const { z: _, pic, layers, ...d } = data;
+    if (kind === 'image') {
+      const file = pictures.get(String(d.id));
+      const old = b.find('image', d.id);
+      if (old && !file) { updateImage(b, old, d); continue; }
+      take(key);
+      if (file?.bitmap) b.addImage(file.bitmap, d.x, d.y, { ...d, blob: file.blob });
+      else b.lost.push({ at: b.items.length, data: d });
+      continue;
+    }
+    take(key);
+    if (kind === 'palette') b.palettes.push(d);
+    else if (kind === 'story') b.storyboards.push(d);
+    else if (kind === 'stroke') b.addStroke(d);
+    else if (kind === 'note') { const n = b.addNote(d); ensureFont(n.font || 'Inter', n.weight, !!n.italic).then(() => { if (b.notes.includes(n)) { b.layoutNote(n); requestRender(); } }); }
+    else if (kind === 'shape') b.addShape(d);
+    else if (kind === 'frame') b.addFrame(d);
+  }
+  for (const kind of ['image', 'stroke', 'note', 'shape', 'frame']) b.sortBy(kind, z);
+  const byZ = (kind) => (p, q) => (z.get(`${kind}:${p.id}`) ?? 0) - (z.get(`${kind}:${q.id}`) ?? 0);
+  b.palettes.sort(byZ('palette'));
+  b.storyboards.sort(byZ('story'));
+  if (stories.size) storyboards.redraw(b, stories);
+  b.selection = chosen.map((k) => b.find(k.slice(0, k.indexOf(':')), Number(k.slice(k.indexOf(':') + 1)))).filter(Boolean);
+  doc.meta.updated = Math.max(doc.meta.updated || 0, when);
+  doc.thumbStale = true;
+  if (doc === activeDoc) palettePanel.render();
+  requestRender();
+}
+// Change an image that's already on the board to match `d`, keeping its picture.
+function updateImage(b, it, d) {
+  if (JSON.stringify(it.crop || null) !== JSON.stringify(d.crop || null)) b.setCrop(it, d.crop || null, { keepPlace: false });
+  if (!!it.grey !== !!d.grey) b.setGrey(it, !!d.grey);
+  Object.assign(it, { name: d.name, sourceUrl: d.sourceUrl, locked: !!d.locked, group: d.group || null, opacity: d.alpha ?? 1, star: !!d.star, guide: d.guide || null, script: d.script || null, sketch: d.sketch || null, titleStyle: d.titleStyle || null });
+  it.sprite.position.set(d.x, d.y);
+  it.sprite.scale.set(d.scaleX, d.scaleY);
+  it.sprite.rotation = d.rotation || 0;
+  it.sprite.alpha = it.opacity;
+  b.setCaption(it, d.caption || '');
+  b.setTitle(it, d.title || '');
+}
+
+let mouseDown = false;
+for (const [type, down] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) window.addEventListener(type, () => { mouseDown = down; }, { capture: true, passive: true });
+
+const cloudHooks = {
+  isOpen: (id) => docs.has(id),
+  mine: (id) => docs.get(id)?.mine !== false,
+  openIds: () => [...docs.keys()],
+  ready: (id) => {
+    const d = docs.get(id);
+    return !!d && d.loaded && d.mine && !d.leaving && !loading && !d.history.busy && !(d === activeDoc && (mouseDown || drag || cropping || noteEditor.editing || sketchOpen()));
+  },
+  meta: (id) => docs.get(id)?.meta,
+  describe: (id) => describeDoc(docs.get(id)),
+  model: (id) => docs.get(id).board,
+  shows: (id, key) => !!docs.get(id)?.board.items.some((i) => String(i.id) === key),
+  decode,
+  applyLive,
+  save: async (id) => { const d = docs.get(id); if (d) await store.putBoard({ ...d.meta, board: describeBoard(d.board, layoutOf(d)) }); },
+  pictureArrived: async (id, key) => {
+    const b = docs.get(id)?.board;
+    const at = b?.lost.find((l) => String(l.data.id) === key);
+    if (!at) return;
+    const blob = await store.loadImage(id, key);
+    const bitmap = blob && await decode(blob, at.data.name);
+    if (!bitmap || docs.get(id)?.board !== b || !b.lost.includes(at)) return;
+    b.lost = b.lost.filter((l) => l !== at);
+    b.addImage(bitmap, at.data.x, at.data.y, { ...at.data, blob, index: at.at });
+    requestRender();
+  },
+  newRecord: (id) => ({ id, name: 'Untitled board', created: Date.now(), updated: 0, handle: null, board: { items: [], layout: defaultLayoutShape() } }),
+  newId: newThingId,
+  progress: driveHooks.onProgress,
+  tooBig: (n) => toast(`${n} picture${n > 1 ? 's are' : ' is'} too big for the cloud and ${n > 1 ? 'stay' : 'stays'} on this computer only.`, 7000),
+  changed: () => { driveHooks.boardsChanged(); if (mainDoc) updateTitle(); },
+  status: (state, detail) => { cloudState = state; cloudProblem = detail || ''; if (state === 'synced') lastSynced = Date.now(); updateDriveButton(); },
+};
+
+function updateCloudButton() {
+  for (const el of document.querySelectorAll('.drive-status')) {
+    const state = !cloud.signedIn() ? 'off' : cloud.needsSignIn() ? 'reconnect' : cloudState;
+    el.dataset.state = state === 'offline' ? 'error' : state;
+    const words = el.querySelector('span');
+    if (words) words.textContent = state === 'off' ? 'Sign in' : 'Cloud';
+    el.title = {
+      off: 'Sign in to have your boards on all your computers',
+      syncing: driveProgress || 'Saving to the cloud…',
+      synced: 'Everything is saved in the cloud',
+      idle: 'Melti cloud',
+      offline: 'No internet. Your work is saved here and goes to the cloud when you\'re back online',
+      reconnect: 'Click to sign in again',
+      error: "Couldn't reach the cloud. Your work is saved here. Click for details",
+    }[state] || 'Melti cloud';
+  }
+}
+function cloudMenu(x, y) {
+  if (!cloud.signedIn() || cloud.needsSignIn()) { cloudSignIn(); return; }
+  showMenu(x, y, [
+    { label: cloudState === 'error' ? `Problem: ${cloudProblem.slice(0, 140)}` : cloudState === 'offline' ? 'No internet: saved on this computer for now' : driveProgress || 'Everything is saved in the cloud ✓', disabled: true },
+    { label: `Signed in as ${cloud.email()}`, disabled: true },
+    '-',
+    { label: 'Sign out', action: () => { if (confirm('Sign out? Your boards stay on this computer and in the cloud; changes you make here stop being saved to the cloud until you sign in again.')) { cloud.signOut(); updateDriveButton(); } } },
+  ]);
+}
+function cloudSignIn() {
+  if (document.querySelector('.cloud-sign')) return;
+  const el = document.createElement('div');
+  el.className = 'mini-dialog drive-explain cloud-sign';
+  el.innerHTML = `
+    <h3>Your boards on all your computers</h3>
+    <p>Sign in and everything is saved in the cloud as you work. The boards already on this computer are added too. You can keep working with no internet.</p>
+    <form><input type="email" required placeholder="Your email" autocomplete="email" aria-label="Your email"><button class="primary">Email me a link</button></form>
+    <p class="quiet" role="status"></p>
+    <div class="buttons"><button data-a="cancel">Not now</button><button data-a="google">Use Google</button></div>`;
+  document.body.appendChild(el);
+  const close = () => { el.remove(); window.removeEventListener('keydown', onKey, true); };
+  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  window.addEventListener('keydown', onKey, true);
+  el.addEventListener('pointerdown', (e) => e.stopPropagation());
+  el.addEventListener('keydown', (e) => { if (e.key !== 'Escape') e.stopPropagation(); });
+  el.querySelector('[data-a="cancel"]').addEventListener('click', close);
+  el.querySelector('[data-a="google"]').addEventListener('click', async () => { await saveNow(); cloud.signInWithGoogle(); });
+  const status = el.querySelector('[role="status"]'), input = el.querySelector('input');
+  el.querySelector('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    status.textContent = 'Sending…';
+    try { await cloud.signInByEmail(input.value.trim()); status.textContent = 'Sent. Open the link in that email, in this browser.'; } catch (err) { status.textContent = err.message; }
+  });
+  input.focus();
+}
 
 // ---------- The phone page: save photos to a board ----------
 //
@@ -3756,7 +4005,8 @@ const home = new Home(document.getElementById('home'), {
   arrange: arrangeBoards,
   setGroup: setBoardsGroup,
   offload: offloadBoard,
-  driveConnected: () => drive.isConnected(),
+  driveConnected: () => drive.isConnected() || cloud.signedIn(),
+  place: () => (cloud.signedIn() ? 'the cloud' : 'Google Drive'),
 });
 
 // ---------- Tabs: the boards you have open ----------
@@ -4208,11 +4458,12 @@ async function receiveBlob(boardId, blob, name, sourceUrl) {
 async function queueForBoard(boardId, blob, name, sourceUrl) {
   const key = `in-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   await store.saveImage(boardId, key, blob);
-  const record = await store.getBoard(boardId);
-  if (!record) return;
-  const data = record.board || { items: [], layout: null };
-  data.incoming = [...(data.incoming || []), { key, name, sourceUrl, at: Date.now() }];
-  await store.putBoard({ ...record, board: data, updated: Date.now() });
+  await store.updateBoard(boardId, (record) => {
+    if (!record) return undefined;
+    const data = record.board || { items: [], layout: null };
+    data.incoming = [...(data.incoming || []), { key, name, sourceUrl, at: Date.now() }];
+    return { ...record, board: data, updated: Date.now() };
+  });
 }
 
 // Place a board's waiting pictures (called once it's on screen).
@@ -5680,7 +5931,7 @@ function openMenu(x, y, pane) {
       { label: `Mouse: the wheel zooms${scrollMode === 'mouse' ? ' ✓' : ''}`, action: () => setScrollMode('mouse') },
       { label: `Trackpad: two fingers move, pinch zooms${scrollMode === 'trackpad' ? ' ✓' : ''}`, action: () => setScrollMode('trackpad') },
     ] },
-    { label: drive.isConnected() ? 'Google Drive: connected ✓' : 'Connect Google Drive…', action: () => (drive.isConnected() ? driveMenu(x, y) : connectDrive()) },
+    cloud.available() ? { label: cloud.signedIn() ? 'Melti cloud: on ✓' : 'Sign in to Melti cloud…', action: () => (cloud.signedIn() ? cloudMenu(x, y) : cloudSignIn()) } : { label: drive.isConnected() ? 'Google Drive: connected ✓' : 'Connect Google Drive…', action: () => (drive.isConnected() ? driveMenu(x, y) : connectDrive()) },
     { label: motionOn() ? 'Liquid motion: on ✓' : 'Liquid motion: off', action: () => { setMotion(!motionOn()); toast(motionOn() ? 'Liquid motion on' : 'Liquid motion off: everything moves instantly', 1800); } },
     '-',
     ...(isInstalled() ? [] : [{ label: 'Install as an app…', action: installApp }]),
@@ -5936,6 +6187,14 @@ await loadCustomFonts();
 store.listBoards().then((b) => { if (b.length) askToKeepStorage(); }).catch(() => {});
 document.fonts.addEventListener('loadingdone', () => { for (const d of docs.values()) d.board.relayoutNotes(); requestRender(); });
 await route();
+announceBoards();
+updateDriveButton();
+if (cloud.available()) {
+  cloud.start(cloudHooks);
+  if (cameBack === 'in') toast('Signed in ✓ Your boards are being saved to the cloud.', 4000);
+  else if (cameBack) toast(`Couldn't sign in: ${cameBack.message}`, 8000);
+}
+syncNow();
 
 // Handy for testing from the browser console.
 window.__refboard = { get board() { return board; }, get docs() { return docs; }, viewports, layout, addImages, saveNow, get current() { return current; }, store, routing: () => routing, syncNow: () => syncNow() };
