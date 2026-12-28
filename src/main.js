@@ -297,6 +297,8 @@ async function saveNow({ thumb = false } = {}) {
   clearTimeout(saveTimer);
   if (!mainDoc || loading) return;
   try {
+    await store.picturesSaved();
+    if (!mainDoc || loading) return;
     const due = thumb || Date.now() - lastThumb > 10000;
     if (due) lastThumb = Date.now();
     for (const d of [...docs.values()]) {
@@ -316,6 +318,9 @@ async function saveNow({ thumb = false } = {}) {
 }
 // Save when the tab is hidden or closed.
 document.addEventListener('visibilitychange', () => { if (document.hidden) saveNow({ thumb: true }); });
+
+// Closing in the second it takes to write new pictures would lose them: ask first.
+window.addEventListener('beforeunload', (e) => { if (store.stillSaving()) e.preventDefault(); });
 
 // ---------- Adding images ----------
 

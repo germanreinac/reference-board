@@ -301,6 +301,7 @@ async function allOf(storeName, boardId) {
 
 // The cloud (src/cloud.js) wants to know when a picture is saved here.
 export const imageSaved = { tell: null };
+const saving = new Set();
 
 export const store = {
   // Your boards (not the ones in the trash).
@@ -333,14 +334,24 @@ export const store = {
     for (const name of ['images', 'previews', 'sketches']) tx.objectStore(name).delete(imagesOf(id));
   }),
   // Images are kept exactly as they came in (full size, never re-compressed).
-  saveImage: async (boardId, imageId, blob, { quiet = false } = {}) => {
-    if (!quiet) await imageSaved.tell?.(boardId, imageId);
-    await run(['images', 'previews'], 'readwrite', (tx) => {
-      tx.objectStore('previews').delete(`${boardId}/${imageId}`);
-      return tx.objectStore('images').put(blob, `${boardId}/${imageId}`);
-    });
-    if (!quiet) await imageSaved.tell?.(boardId, imageId);
+  saveImage: (boardId, imageId, blob, { quiet = false } = {}) => {
+    const work = (async () => {
+      if (!quiet) imageSaved.tell?.(boardId, imageId);
+      await run(['images', 'previews'], 'readwrite', (tx) => {
+        tx.objectStore('previews').delete(`${boardId}/${imageId}`);
+        return tx.objectStore('images').put(blob, `${boardId}/${imageId}`);
+      });
+      if (!quiet) await imageSaved.tell?.(boardId, imageId);
+    })();
+    saving.add(work);
+    const done = () => saving.delete(work);
+    work.then(done, done);
+    return work;
   },
+  // Pictures still being written. A board is saved after its pictures, so a saved board
+  // never lists one that isn't there (say, when Melti is closed right after adding it).
+  stillSaving: () => saving.size > 0,
+  picturesSaved: async () => { await Promise.allSettled([...saving]); },
   // Which pictures of a board are here.
   imageKeys: async (boardId) => new Set((await run('images', 'readonly', (tx) => tx.objectStore('images').getAllKeys(imagesOf(boardId)))).map((k) => String(k).slice(boardId.length + 1))),
   deleteImage: (boardId, imageId) => run(['images', 'previews'], 'readwrite', (tx) => {
