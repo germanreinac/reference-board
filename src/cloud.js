@@ -49,6 +49,10 @@ export function finishSignIn() {
 
 const backTo = () => encodeURIComponent(location.origin + location.pathname);
 export function signInWithGoogle() { location.href = `${CONFIG.url}/auth/v1/authorize?provider=google&redirect_to=${backTo()}`; }
+// Is signing in with Google set up in the cloud project?
+export async function googleReady() {
+  try { return !!(await (await fetch(`${CONFIG.url}/auth/v1/settings`, { headers: { apikey: CONFIG.key } })).json()).external?.google; } catch { return false; }
+}
 export async function signInByEmail(address) {
   const res = await fetch(`${CONFIG.url}/auth/v1/otp?redirect_to=${backTo()}`, { method: 'POST', headers: { apikey: CONFIG.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: address, create_user: true }) });
   if (!res.ok) throw new Error((await explain(res)) || "The email couldn't be sent.");

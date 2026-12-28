@@ -3002,7 +3002,7 @@ function driveExplainer() {
       <p>So they follow you to other computers and your phone, and you have a backup.</p>
       <ul>
         <li><strong>Melti only sees the files it makes.</strong> It can't read, change or delete anything else in your Drive.</li>
-        <li><strong>Your boards go to your own Drive</strong>, in a folder called “Melti App”. They are not sent to us; there is no Melti server.</li>
+        <li><strong>Your boards go to your own Drive</strong>, in a folder called “Melti App”. They are not sent to us.</li>
         <li><strong>It's optional.</strong> Melti works without it, and you can disconnect at any time.</li>
       </ul>
       <p class="quiet">Next, Google will ask you to confirm. Its wording (“see, edit, create and delete only the specific files you use with this app”) means the same thing. <a href="privacy.html" target="_blank" rel="noopener">How Melti handles your data</a></p>
@@ -3022,6 +3022,7 @@ async function connectDrive() {
   try {
     await drive.connect();
     if (mode === 'add') { toast('Connected to Google Drive ✓', 2000); return; }
+    if (cloud.signedIn()) { toast('Connected to Google Drive ✓ Boards whose pictures are only there will open now.', 4000); return; }
     toast('Connected to Google Drive. Your boards are being copied to a "Melti App" folder…', 3500);
     await syncNow();
     if (driveState === 'synced') toast('Your boards are in Google Drive ✓', 2500);
@@ -3049,7 +3050,6 @@ function updateDriveButton() {
 }
 
 function driveMenu(x, y) {
-  if (cloud.available()) { cloudMenu(x, y); return; }
   if (!drive.isConnected()) {
     showMenu(x, y, [
       { label: 'Connect Google Drive…', action: connectDrive },
@@ -3060,7 +3060,7 @@ function driveMenu(x, y) {
   showMenu(x, y, [
     ...(drive.needsReconnect() || driveState === 'reconnect' ? [{ label: 'Reconnect Google Drive', action: connectDrive }] : []),
     ...(driveState === 'error' && drive.lastError() ? [{ label: `Problem: ${drive.lastError().slice(0, 140)}`, disabled: true }, '-'] : []),
-    { label: 'Sync now', action: async () => { await syncNow(); toast(driveState === 'synced' ? 'Synced with Google Drive ✓' : `Couldn't sync: ${drive.lastError() || 'try reconnecting'}`, driveState === 'synced' ? 2000 : 9000); } },
+    ...(cloud.signedIn() ? [{ label: 'Resting: your boards are saved in the Melti cloud now. The copies in Drive stay as they were.', disabled: true }] : [{ label: 'Sync now', action: async () => { await syncNow(); toast(driveState === 'synced' ? 'Synced with Google Drive ✓' : `Couldn't sync: ${drive.lastError() || 'try reconnecting'}`, driveState === 'synced' ? 2000 : 9000); } }]),
     { label: 'Open the folder in Google Drive', action: () => window.open(drive.driveFolderUrl(), '_blank', 'noopener') },
     ...drive.leftovers().map((l) => ({ label: `Unfinished upload: “${l.name}”`, submenu: [
       { label: 'Bring that board back into Melti (same name) and its upload carries on.', disabled: true },
@@ -3075,7 +3075,7 @@ for (const el of document.querySelectorAll('.drive-status')) {
   el.addEventListener('click', (e) => {
     if (!cloud.available() && drive.isConnected() && (drive.needsReconnect() || driveState === 'reconnect')) { connectDrive(); return; }
     const r = e.currentTarget.getBoundingClientRect();
-    driveMenu(Math.max(8, r.right - 260), r.bottom + 4);
+    (cloud.available() ? cloudMenu : driveMenu)(Math.max(8, r.right - 260), r.bottom + 4);
   });
 }
 setInterval(updateDriveButton, 30000);
@@ -3227,7 +3227,7 @@ function cloudSignIn() {
     <p>Sign in and everything is saved in the cloud as you work. The boards already on this computer are added too. You can keep working with no internet.</p>
     <form><input type="email" required placeholder="Your email" autocomplete="email" aria-label="Your email"><button class="primary">Email me a link</button></form>
     <p class="quiet" role="status"></p>
-    <div class="buttons"><button data-a="cancel">Not now</button><button data-a="google">Use Google</button></div>`;
+    <div class="buttons"><button data-a="cancel">Not now</button><button data-a="google" hidden>Use Google</button></div>`;
   document.body.appendChild(el);
   const close = () => { el.remove(); window.removeEventListener('keydown', onKey, true); };
   const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
@@ -3242,6 +3242,7 @@ function cloudSignIn() {
     status.textContent = 'Sending…';
     try { await cloud.signInByEmail(input.value.trim()); status.textContent = 'Sent. Open the link in that email, in this browser.'; } catch (err) { status.textContent = err.message; }
   });
+  cloud.googleReady().then((yes) => { el.querySelector('[data-a="google"]').hidden = !yes; });
   input.focus();
 }
 
@@ -3379,6 +3380,7 @@ document.getElementById('home-more').addEventListener('click', (e) => {
     { label: 'Back up all boards', action: backupAllBoards },
     ...(document.getElementById('install-button').hidden ? [] : [{ label: 'Install Melti as an app…', action: () => document.getElementById('install-button').click() }]),
     '-',
+    ...(cloud.available() ? [{ label: drive.isConnected() ? 'Google Drive…' : 'Connect Google Drive…', action: () => (drive.isConnected() ? driveMenu(innerWidth - 300, 60) : connectDrive()) }] : []),
     { label: 'How Melti handles your data', action: () => window.open('privacy.html', '_blank', 'noopener') },
   ]);
 });
@@ -5931,7 +5933,8 @@ function openMenu(x, y, pane) {
       { label: `Mouse: the wheel zooms${scrollMode === 'mouse' ? ' ✓' : ''}`, action: () => setScrollMode('mouse') },
       { label: `Trackpad: two fingers move, pinch zooms${scrollMode === 'trackpad' ? ' ✓' : ''}`, action: () => setScrollMode('trackpad') },
     ] },
-    cloud.available() ? { label: cloud.signedIn() ? 'Melti cloud: on ✓' : 'Sign in to Melti cloud…', action: () => (cloud.signedIn() ? cloudMenu(x, y) : cloudSignIn()) } : { label: drive.isConnected() ? 'Google Drive: connected ✓' : 'Connect Google Drive…', action: () => (drive.isConnected() ? driveMenu(x, y) : connectDrive()) },
+    ...(cloud.available() ? [{ label: cloud.signedIn() ? 'Melti cloud: on ✓' : 'Sign in to Melti cloud…', action: () => (cloud.signedIn() ? cloudMenu(x, y) : cloudSignIn()) }] : []),
+    { label: drive.isConnected() ? 'Google Drive: connected ✓' : 'Connect Google Drive…', action: () => (drive.isConnected() ? driveMenu(x, y) : connectDrive()) },
     { label: motionOn() ? 'Liquid motion: on ✓' : 'Liquid motion: off', action: () => { setMotion(!motionOn()); toast(motionOn() ? 'Liquid motion on' : 'Liquid motion off: everything moves instantly', 1800); } },
     '-',
     ...(isInstalled() ? [] : [{ label: 'Install as an app…', action: installApp }]),
