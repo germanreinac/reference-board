@@ -2,7 +2,7 @@
 //
 // A board is split into things, each with a key: "meta" (name, project, look…),
 // "image:12", "note:34", "stroke:56"… For each thing we remember its `base`:
-//   { rev, data, seen }   data: what the cloud has; seen: how that same version looked on
+//   { rev, data, seen }   data: what Drive had; seen: how that same version looked on
 //                         this computer (left out when it's identical)
 // Whatever differs from `seen` was changed here; whatever arrives with a higher rev was
 // changed elsewhere. The two are combined property by property, so moving an image on one
@@ -34,7 +34,7 @@ export const pictureKeys = (item) => [String(item.id), ...(item.sketch?.layers |
 
 // A board's record, split into things: Map key -> data. `hashOf(pictureKey)` gives a
 // picture's fingerprint (undefined: not known). Images whose picture isn't known, and that
-// the cloud doesn't have either, are listed in `held`: they wait until it is.
+// Drive doesn't have either, are listed in `held`: they wait until it is.
 export function split(record, base, hashOf) {
   const out = new Map(), held = [];
   const meta = {};
@@ -94,9 +94,10 @@ export function heights(old) {
 }
 
 // Are these two different things that happen to have the same number? (Only possible for
-// boards that were on two computers before the cloud: numbers are unique now.)
+// boards from before numbers were made unique.)
 function strangers(key, a, b) {
-  const kind = key.split(':')[0];
+  const [kind, id] = key.split(':');
+  if (Number(id) > 1e9) return false;      // (one of the new, unique numbers)
   if (kind === 'image') return !same(a.pic, b.pic) && !(a.sketch && b.sketch);
   if (kind === 'stroke') return !same(a.points, b.points);
   if (kind === 'note') return !same(a.text, b.text);
@@ -169,7 +170,7 @@ export function changesOf(things, held, base) {
     if (seen && same(mine, seen)) continue;
     let data = mine;
     if (seen) {
-      // The cloud's version with only what changed here on top.
+      // Drive's version with only what changed here on top.
       data = { ...b.data };
       for (const p of new Set([...Object.keys(mine), ...Object.keys(seen)])) {
         if (same(mine[p], seen[p])) continue;
@@ -192,7 +193,7 @@ export function applyTo(record, things, result) {
   for (const [list, kind] of LISTS) {
     const rows = [...all].filter(([k]) => k.startsWith(`${kind}:`)).map(([, d]) => d).sort((a, b) => a.z - b.z || (String(a.id) < String(b.id) ? -1 : 1));
     // (Images still waiting for their picture aren't in `things`: they stay as they are.)
-    const waiting = (board[list] || []).filter((d) => d && !known.has(`${kind}:${d.id}`));
+    const waiting = (board[list] || []).filter((d) => d && !known.has(`${kind}:${d.id}`) && !all.has(`${kind}:${d.id}`));
     board[list] = [...rows.map(({ z, pic, layers, ...d }) => d), ...waiting];
   }
   renameIn(board, result.renamed);

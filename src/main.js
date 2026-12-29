@@ -12,7 +12,6 @@ import { Camera } from './camera.js';
 import { openCompare, compareOpen } from './compare.js';
 import { motionOn, setMotion, averageColour, ripple } from './liquid.js';
 import * as drive from './drive.js';
-import * as cloud from './cloud.js';
 import { Layout } from './layout.js';
 import { Viewports } from './viewports.js';
 import { Home } from './home.js';
@@ -42,8 +41,7 @@ import {
   store, newBoardId, askToKeepStorage, storageIsKept, packBackup, unpackBackup, isBackupFile, BACKUP_EXT,
 } from './storage.js';
 
-// Coming back from signing in to the cloud? (Before anything reads the address.)
-const cameBack = cloud.finishSignIn();
+localStorage.removeItem('refboard.cloud');   // (a sign-in that isn't used any more)
 
 loadTheme();
 const BOARD_COLOUR = themeColours().board;
@@ -303,7 +301,7 @@ async function saveNow({ thumb = false } = {}) {
     if (due) lastThumb = Date.now();
     for (const d of [...docs.values()]) {
       // (Not while it's still loading; nor when another tab has it, which would undo that tab's work.)
-      if (!d.loaded || (!d.mine && cloud.signedIn())) continue;
+      if (!d.loaded || (!d.mine && drive.isConnected())) continue;
       const lay = d === mainDoc ? layout() : { toJSON: () => d.layoutJSON };
       await store.putBoard({ ...d.meta, board: describeBoard(d.board, lay) });
       if (d.thumbStale && due) {
@@ -2347,7 +2345,7 @@ async function loadBoard(data, getBlob, board, { withLayout = true, boardId = nu
       .then(() => { board.relayoutNotes(); board.frames.forEach((f) => board.drawFrame(f)); requestRender(); });
     board.selected = null;
     if (withLayout) viewports.setLayout(data?.layout ? Layout.fromJSON(data.layout) : new Layout());
-    if (missing) toast(cloud.signedIn() ? `${missing} image${missing > 1 ? 's are' : ' is'} still on the way.` : `${missing} image${missing > 1 ? 's' : ''} couldn't be loaded. ${missing > 1 ? 'They stay' : 'It stays'} part of the board.`, 4000);
+    if (missing) toast(drive.isConnected() ? `${missing} image${missing > 1 ? 's are' : ' is'} still on the way from Drive.` : `${missing} image${missing > 1 ? 's' : ''} couldn't be loaded. ${missing > 1 ? 'They stay' : 'It stays'} part of the board.`, 4000);
   } finally {
     loading = false;
     hideProgress();
@@ -2356,7 +2354,7 @@ async function loadBoard(data, getBlob, board, { withLayout = true, boardId = nu
 
 async function openBoardById(id) {
   let data = null, doc = null;
-  await cloud.holdBoard(id, async () => {
+  await drive.holdBoard(id, async () => {
     const record = await store.getBoard(id);
     if (!record) return;
     const { board: saved, ...meta } = record;
@@ -2373,7 +2371,6 @@ async function openBoardById(id) {
     await loadBoard(data, (item) => files.get(String(item.id)), doc.board, { boardId: id, previews });
     await upgradeOldSketches(id, doc.board);
     doc.loaded = true;
-    await cloud.opened(id, record, describeDoc(doc)).catch((err) => console.warn('Cloud', err));
   });
   if (!doc) {
     toast('That board no longer exists.');
@@ -2400,29 +2397,27 @@ async function openBoardById(id) {
 const layoutOf = (d) => (d === mainDoc ? layout() : { toJSON: () => d.layoutJSON });
 const describeDoc = (d) => JSON.parse(JSON.stringify({ ...d.meta, handle: null, board: describeBoard(d.board, layoutOf(d)) }));
 
-// With the cloud on, a board is looked after by one tab at a time.
+// With Drive connected, a board is looked after by one tab at a time.
 function claim(doc) {
-  if (!cloud.available()) return Promise.resolve();
   return new Promise((ready) => {
     navigator.locks.request(`melti-open-${doc.meta.id}`, { ifAvailable: true }, (lock) => {
       doc.mine = !!lock;
-      if (!lock && cloud.signedIn()) toast('This board is already open in another tab. Carry on there: changes made here aren\'t saved.', 9000);
+      if (!lock && drive.isConnected()) toast('This board is already open in another tab. Carry on there: changes made here aren\'t saved.', 9000);
       ready();
       return lock ? new Promise((free) => { doc.letGo = free; }) : undefined;
     });
   });
 }
-// Before letting boards go: wait for any change from the cloud that's being put on them.
+// Before letting boards go: wait for any change from Drive that's being put on them.
 async function settleDocs(list) {
-  if (!cloud.signedIn()) return;
-  for (const d of list) { d.leaving = true; await cloud.holdBoard(d.meta.id, () => {}); }
+  for (const d of list) { d.leaving = true; await drive.holdBoard(d.meta.id, () => {}); }
 }
 
 // Load a board to show in a pane next to the main one. Returns its doc, or null if it's gone.
 async function loadOtherBoard(id) {
   if (docs.has(id)) return docs.get(id);
   let data = null, doc = null;
-  await cloud.holdBoard(id, async () => {
+  await drive.holdBoard(id, async () => {
     const record = await store.getBoard(id);
     if (!record || record.offloaded) return;   // (gone, or its pictures aren't on this computer)
     const { board: saved, ...meta } = record;
@@ -2434,7 +2429,6 @@ async function loadOtherBoard(id) {
     const [files, previews] = await Promise.all([store.loadImages(id), store.loadPreviews(id)]);
     await loadBoard(data, (item) => files.get(String(item.id)), doc.board, { withLayout: false, boardId: id, previews });
     doc.loaded = true;
-    await cloud.opened(id, record, describeDoc(doc)).catch((err) => console.warn('Cloud', err));
   });
   if (!doc) return null;
   doc.thumbStale = !doc.board.isEmpty() && !(await store.loadThumb(id).catch(() => null));
@@ -2628,8 +2622,8 @@ async function deleteBoards(ids) {
   const what = records.length === 1 ? `"${records[0].name}"` : `these ${records.length} boards`;
   if (!confirm(`Delete ${what}?\n\nIt goes to the trash, where you can bring it back for ${TRASH_DAYS} days.`)) return false;
   for (const rec of records) {
-    if (!cloud.signedIn()) drive.removeBoard(rec);
-    await store.updateBoard(rec.id, (now) => { const { drive: gone, ...rest } = now || rec; return { ...rest, trashed: Date.now(), changed: Date.now() }; });   // (restoring it uploads it afresh)
+    await store.updateBoard(rec.id, (now) => ({ ...(now || rec), trashed: Date.now() }));
+    drive.removeBoard(rec);
   }
   const gone = new Set(records.map((r) => r.id));
   tabIds = tabIds.filter((t) => !gone.has(t));
@@ -2654,7 +2648,7 @@ async function purgeBoards(ids, { ask = true } = {}) {
   if (!records.length) return false;
   const what = records.length === 1 ? `"${records[0].name}"` : `these ${records.length} boards`;
   if (ask && !confirm(`Delete ${what} for good? This can't be undone.`)) return false;
-  for (const rec of records) { if (!cloud.signedIn()) drive.markGone(rec.id); await store.deleteBoard(rec.id); await cloud.forget(rec.id); }
+  for (const rec of records) { drive.markGone(rec.id); await store.deleteBoard(rec.id); }
   await home.refresh();
   syncSoon();
   return true;
@@ -2867,7 +2861,7 @@ async function exportBoard(id) {
 // ---------- Google Drive ----------
 //
 // Boards sync with your own Google Drive (see src/drive.js): when the app opens, every
-// 3 minutes, when you come back to the tab, and shortly after you change something.
+// 45 seconds, when you come back to the tab, and shortly after you change something.
 
 const driveButton = document.getElementById('drive-button');
 let driveState = drive.isConnected() ? 'idle' : 'off';
@@ -2882,7 +2876,6 @@ let driveProgress = '';
 const sizeText = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
 
 async function offloadBoard(id) {
-  if (cloud.signedIn()) return offloadToCloud(id);
   if (!drive.isConnected()) { toast('Connect Google Drive first (the Google Drive button, top right): the board has to be safely there before it can be removed from this computer.', 6000); return; }
   if (docs.has(id)) { toast('Close this board first.'); return; }
   toast('Checking that everything is in Google Drive…', 60000);
@@ -2908,20 +2901,6 @@ async function offloadBoard(id) {
 // Opening a board that was removed from this computer: get its pictures back first.
 // Returns true when it's ready to open.
 async function bringBoardBack(rec) {
-  if (cloud.signedIn()) {
-    toast(`Getting "${rec.name}"…`, 600000);
-    const r = await cloud.getPictures(rec.id, (done, total) => { if (done % 5 === 0 || done === total) toast(`Getting "${rec.name}"… ${done} of ${total}`, 600000); });
-    const here = await store.imageKeys(rec.id);
-    const items = rec.board?.items || [];
-    const absent = items.filter((i) => !here.has(String(i.id))).length;
-    // (A board whose pictures were only ever in Google Drive: get them from there, below.)
-    if (!absent || !drive.isConnected()) {
-      if (absent && absent === items.length) { toast(r.failed ? `Couldn't get "${rec.name}". Check your internet connection and try again.` : `The pictures of "${rec.name}" are only in Google Drive. Connect Drive to bring them back.`, 6000); return false; }
-      await store.updateBoard(rec.id, (now) => now && { ...now, offloaded: false });
-      toast(absent ? `${absent} image${absent > 1 ? 's' : ''} couldn't be downloaded yet.` : `"${rec.name}" is back on this computer.`, 2500);
-      return true;
-    }
-  }
   if (!drive.isConnected()) { toast(`"${rec.name}" is kept in Google Drive. Connect Google Drive (top right) to open it.`, 6000); return false; }
   try {
     toast(`Getting "${rec.name}" from Google Drive…`, 600000);
@@ -2934,24 +2913,6 @@ async function bringBoardBack(rec) {
     toast(err.message === 'reconnect' ? `Google Drive needs you to sign in again (the Google Drive button, top right) to open "${rec.name}".` : `Couldn't get "${rec.name}" from Google Drive. Check your internet connection and try again.`, 6000);
     return false;
   }
-}
-
-async function offloadToCloud(id) {
-  if (docs.has(id)) { toast('Close this board first.'); return; }
-  toast('Checking that everything is in the cloud…', 60000);
-  await cloud.sync();
-  const rec = await store.getBoard(id);
-  if (!rec) return;
-  if (!(await cloud.safe(id))) { toast("This board isn't fully in the cloud yet, so it's staying here. Try again in a moment.", 5000); return; }
-  const bytes = [...(await store.loadImages(id)).values()].reduce((a, b) => a + (b?.size || 0), 0);
-  toastEl.classList.remove('show');
-  if (!confirm(`Remove the pictures of "${rec.name}" from this computer?\n\nThis frees about ${sizeText(bytes)}. The board stays safe in the cloud and in your list, and downloads again when you open it.`)) return;
-  await store.updateBoard(id, (now) => now && { ...now, offloaded: true });
-  await store.deleteBoardFiles(id);
-  tabIds = tabIds.filter((t) => t !== id);
-  saveTabs();
-  await home.refresh();
-  toast(`Freed about ${sizeText(bytes)}. "${rec.name}" is in the cloud.`, 4000);
 }
 
 const driveHooks = {
@@ -2980,21 +2941,17 @@ window.addEventListener('drive-updated', (e) => {
 });
 
 function syncNow() {
-  // With Melti's cloud on, Drive rests: its copy stays there as it is, and nothing from it
-  // can overwrite a board.
-  if (cloud.signedIn()) return mode === 'add' ? Promise.resolve() : cloud.sync();
   if (!drive.isConnected() || mode === 'add') return Promise.resolve();
   return drive.sync(driveHooks);
 }
 let syncTimer;
 function syncSoon() {
-  if (cloud.signedIn()) { cloud.soon(); return; }
   if (!drive.isConnected()) return;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(syncNow, 15000);
+  syncTimer = setTimeout(syncNow, 5000);
 }
-setInterval(() => { if (!cloud.signedIn()) syncNow(); }, 180000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !cloud.signedIn()) syncNow(); });
+setInterval(() => { if (!document.hidden) syncNow(); }, 45000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
 
 // Before Google's own permission window: say plainly what connecting does and doesn't do.
 // Shown the first time only (reconnecting later goes straight to Google).
@@ -3027,7 +2984,6 @@ async function connectDrive() {
   try {
     await drive.connect();
     if (mode === 'add') { toast('Connected to Google Drive ✓', 2000); return; }
-    if (cloud.signedIn()) { toast('Connected to Google Drive ✓ Boards whose pictures are only there will open now.', 4000); return; }
     toast('Connected to Google Drive. Your boards are being copied to a "Melti App" folder…', 3500);
     await syncNow();
     if (driveState === 'synced') toast('Your boards are in Google Drive ✓', 2500);
@@ -3039,7 +2995,6 @@ async function connectDrive() {
 }
 
 function updateDriveButton() {
-  if (cloud.available()) { updateCloudButton(); return; }
   for (const el of document.querySelectorAll('.drive-status')) {
     el.dataset.state = drive.isConnected() ? (drive.needsReconnect() && driveState !== 'syncing' ? 'reconnect' : driveState) : 'off';
     const mins = lastSynced ? Math.round((Date.now() - lastSynced) / 60000) : null;
@@ -3065,7 +3020,7 @@ function driveMenu(x, y) {
   showMenu(x, y, [
     ...(drive.needsReconnect() || driveState === 'reconnect' ? [{ label: 'Reconnect Google Drive', action: connectDrive }] : []),
     ...(driveState === 'error' && drive.lastError() ? [{ label: `Problem: ${drive.lastError().slice(0, 140)}`, disabled: true }, '-'] : []),
-    ...(cloud.signedIn() ? [{ label: 'Resting: your boards are saved in the Melti cloud now. The copies in Drive stay as they were.', disabled: true }] : [{ label: 'Sync now', action: async () => { await syncNow(); toast(driveState === 'synced' ? 'Synced with Google Drive ✓' : `Couldn't sync: ${drive.lastError() || 'try reconnecting'}`, driveState === 'synced' ? 2000 : 9000); } }]),
+    { label: 'Sync now', action: async () => { await syncNow(); toast(driveState === 'synced' ? 'Synced with Google Drive ✓' : `Couldn't sync: ${drive.lastError() || 'try reconnecting'}`, driveState === 'synced' ? 2000 : 9000); } },
     { label: 'Open the folder in Google Drive', action: () => window.open(drive.driveFolderUrl(), '_blank', 'noopener') },
     ...drive.leftovers().map((l) => ({ label: `Unfinished upload: “${l.name}”`, submenu: [
       { label: 'Bring that board back into Melti (same name) and its upload carries on.', disabled: true },
@@ -3078,19 +3033,14 @@ function driveMenu(x, y) {
 }
 for (const el of document.querySelectorAll('.drive-status')) {
   el.addEventListener('click', (e) => {
-    if (!cloud.available() && drive.isConnected() && (drive.needsReconnect() || driveState === 'reconnect')) { connectDrive(); return; }
+    if (drive.isConnected() && (drive.needsReconnect() || driveState === 'reconnect')) { connectDrive(); return; }
     const r = e.currentTarget.getBoundingClientRect();
-    (cloud.available() ? cloudMenu : driveMenu)(Math.max(8, r.right - 260), r.bottom + 4);
+    driveMenu(Math.max(8, r.right - 260), r.bottom + 4);
   });
 }
 setInterval(updateDriveButton, 30000);
 
-// ---------- Melti's cloud ----------
-//
-// The same boards on every computer you sign in on (see src/cloud.js). Shown only once
-// src/cloud-config.js says where the cloud is.
-
-let cloudState = 'idle', cloudProblem = '';
+// ---------- Changes from another computer, on a board that's open ----------
 
 // Put changes from another computer on a board that's on screen.
 function applyLive(id, result, things, pictures, when) {
@@ -3163,93 +3113,24 @@ function updateImage(b, it, d) {
 let mouseDown = false;
 for (const [type, down] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) window.addEventListener(type, () => { mouseDown = down; }, { capture: true, passive: true });
 
-const cloudHooks = {
-  isOpen: (id) => docs.has(id),
-  mine: (id) => docs.get(id)?.mine !== false,
+Object.assign(driveHooks, {
+  later: () => syncSoon(),
   openIds: () => [...docs.keys()],
+  mine: (id) => docs.get(id)?.mine !== false,
+  // Loaded, looked after by this tab, and not being dragged, typed in or painted right now?
   ready: (id) => {
     const d = docs.get(id);
     return !!d && d.loaded && d.mine && !d.leaving && !loading && !d.history.busy && !(d === activeDoc && (mouseDown || drag || cropping || noteEditor.editing || sketchOpen()));
   },
-  meta: (id) => docs.get(id)?.meta,
   describe: (id) => describeDoc(docs.get(id)),
   model: (id) => docs.get(id).board,
   shows: (id, key) => !!docs.get(id)?.board.items.some((i) => String(i.id) === key),
   decode,
   applyLive,
-  save: async (id) => { const d = docs.get(id); if (d) await store.putBoard({ ...d.meta, board: describeBoard(d.board, layoutOf(d)) }); },
-  pictureArrived: async (id, key) => {
-    const b = docs.get(id)?.board;
-    const at = b?.lost.find((l) => String(l.data.id) === key);
-    if (!at) return;
-    const blob = await store.loadImage(id, key);
-    const bitmap = blob && await decode(blob, at.data.name);
-    if (!bitmap || docs.get(id)?.board !== b || !b.lost.includes(at)) return;
-    b.lost = b.lost.filter((l) => l !== at);
-    b.addImage(bitmap, at.data.x, at.data.y, { ...at.data, blob, index: at.at });
-    requestRender();
-  },
+  save: async (id, changes) => { const d = docs.get(id); if (d) { Object.assign(d.meta, changes); await store.putBoard({ ...d.meta, board: describeBoard(d.board, layoutOf(d)) }); updateTitle(); } },
   newRecord: (id) => ({ id, name: 'Untitled board', created: Date.now(), updated: 0, handle: null, board: { items: [], layout: defaultLayoutShape() } }),
   newId: newThingId,
-  progress: driveHooks.onProgress,
-  tooBig: (n) => toast(`${n} picture${n > 1 ? 's are' : ' is'} too big for the cloud and ${n > 1 ? 'stay' : 'stays'} on this computer only.`, 7000),
-  changed: () => { driveHooks.boardsChanged(); if (mainDoc) updateTitle(); },
-  status: (state, detail) => { cloudState = state; cloudProblem = detail || ''; if (state === 'synced') lastSynced = Date.now(); updateDriveButton(); },
-};
-
-function updateCloudButton() {
-  for (const el of document.querySelectorAll('.drive-status')) {
-    const state = !cloud.signedIn() ? 'off' : cloud.needsSignIn() ? 'reconnect' : cloudState;
-    el.dataset.state = state === 'offline' ? 'error' : state;
-    const words = el.querySelector('span');
-    if (words) words.textContent = state === 'off' ? 'Sign in' : 'Cloud';
-    el.title = {
-      off: 'Sign in to have your boards on all your computers',
-      syncing: driveProgress || 'Saving to the cloud…',
-      synced: 'Everything is saved in the cloud',
-      idle: 'Melti cloud',
-      offline: 'No internet. Your work is saved here and goes to the cloud when you\'re back online',
-      reconnect: 'Click to sign in again',
-      error: "Couldn't reach the cloud. Your work is saved here. Click for details",
-    }[state] || 'Melti cloud';
-  }
-}
-function cloudMenu(x, y) {
-  if (!cloud.signedIn() || cloud.needsSignIn()) { cloudSignIn(); return; }
-  showMenu(x, y, [
-    { label: cloudState === 'error' ? `Problem: ${cloudProblem.slice(0, 140)}` : cloudState === 'offline' ? 'No internet: saved on this computer for now' : driveProgress || 'Everything is saved in the cloud ✓', disabled: true },
-    { label: `Signed in as ${cloud.email()}`, disabled: true },
-    '-',
-    { label: 'Sign out', action: () => { if (confirm('Sign out? Your boards stay on this computer and in the cloud; changes you make here stop being saved to the cloud until you sign in again.')) { cloud.signOut(); updateDriveButton(); } } },
-  ]);
-}
-function cloudSignIn() {
-  if (document.querySelector('.cloud-sign')) return;
-  const el = document.createElement('div');
-  el.className = 'mini-dialog drive-explain cloud-sign';
-  el.innerHTML = `
-    <h3>Your boards on all your computers</h3>
-    <p>Sign in and everything is saved in the cloud as you work. The boards already on this computer are added too. You can keep working with no internet.</p>
-    <form><input type="email" required placeholder="Your email" autocomplete="email" aria-label="Your email"><button class="primary">Email me a link</button></form>
-    <p class="quiet" role="status"></p>
-    <div class="buttons"><button data-a="cancel">Not now</button><button data-a="google" hidden>Use Google</button></div>`;
-  document.body.appendChild(el);
-  const close = () => { el.remove(); window.removeEventListener('keydown', onKey, true); };
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
-  window.addEventListener('keydown', onKey, true);
-  el.addEventListener('pointerdown', (e) => e.stopPropagation());
-  el.addEventListener('keydown', (e) => { if (e.key !== 'Escape') e.stopPropagation(); });
-  el.querySelector('[data-a="cancel"]').addEventListener('click', close);
-  el.querySelector('[data-a="google"]').addEventListener('click', async () => { await saveNow(); cloud.signInWithGoogle(); });
-  const status = el.querySelector('[role="status"]'), input = el.querySelector('input');
-  el.querySelector('form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    status.textContent = 'Sending…';
-    try { await cloud.signInByEmail(input.value.trim()); status.textContent = 'Sent. Open the link in that email, in this browser.'; } catch (err) { status.textContent = err.message; }
-  });
-  cloud.googleReady().then((yes) => { el.querySelector('[data-a="google"]').hidden = !yes; });
-  input.focus();
-}
+});
 
 // ---------- The phone page: save photos to a board ----------
 //
@@ -3385,7 +3266,6 @@ document.getElementById('home-more').addEventListener('click', (e) => {
     { label: 'Back up all boards', action: backupAllBoards },
     ...(document.getElementById('install-button').hidden ? [] : [{ label: 'Install Melti as an app…', action: () => document.getElementById('install-button').click() }]),
     '-',
-    ...(cloud.available() ? [{ label: drive.isConnected() ? 'Google Drive…' : 'Connect Google Drive…', action: () => (drive.isConnected() ? driveMenu(innerWidth - 300, 60) : connectDrive()) }] : []),
     { label: 'How Melti handles your data', action: () => window.open('privacy.html', '_blank', 'noopener') },
   ]);
 });
@@ -4012,8 +3892,7 @@ const home = new Home(document.getElementById('home'), {
   arrange: arrangeBoards,
   setGroup: setBoardsGroup,
   offload: offloadBoard,
-  driveConnected: () => drive.isConnected() || cloud.signedIn(),
-  place: () => (cloud.signedIn() ? 'the cloud' : 'Google Drive'),
+  driveConnected: () => drive.isConnected(),
 });
 
 // ---------- Tabs: the boards you have open ----------
@@ -5938,7 +5817,6 @@ function openMenu(x, y, pane) {
       { label: `Mouse: the wheel zooms${scrollMode === 'mouse' ? ' ✓' : ''}`, action: () => setScrollMode('mouse') },
       { label: `Trackpad: two fingers move, pinch zooms${scrollMode === 'trackpad' ? ' ✓' : ''}`, action: () => setScrollMode('trackpad') },
     ] },
-    ...(cloud.available() ? [{ label: cloud.signedIn() ? 'Melti cloud: on ✓' : 'Sign in to Melti cloud…', action: () => (cloud.signedIn() ? cloudMenu(x, y) : cloudSignIn()) }] : []),
     { label: drive.isConnected() ? 'Google Drive: connected ✓' : 'Connect Google Drive…', action: () => (drive.isConnected() ? driveMenu(x, y) : connectDrive()) },
     { label: motionOn() ? 'Liquid motion: on ✓' : 'Liquid motion: off', action: () => { setMotion(!motionOn()); toast(motionOn() ? 'Liquid motion on' : 'Liquid motion off: everything moves instantly', 1800); } },
     '-',
@@ -6197,11 +6075,6 @@ document.fonts.addEventListener('loadingdone', () => { for (const d of docs.valu
 await route();
 announceBoards();
 updateDriveButton();
-if (cloud.available()) {
-  cloud.start(cloudHooks);
-  if (cameBack === 'in') toast('Signed in ✓ Your boards are being saved to the cloud.', 4000);
-  else if (cameBack) toast(`Couldn't sign in: ${cameBack.message}`, 8000);
-}
 syncNow();
 
 // Handy for testing from the browser console.

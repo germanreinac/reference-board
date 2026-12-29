@@ -222,7 +222,7 @@ export function downloadBlob(blob, name) {
 //   boards  one record per board: name, dates, and the board description
 //   images  every image file, stored once, keyed "<board id>/<image id>"
 //   thumbs  a small preview picture of each board, for the home screen
-//   state   only used by the very first version; moved into "boards" on upgrade
+//   state   the last version of each board seen in Google Drive (to combine changes)
 //
 // Images are written once when they're added, and the small board description is
 // rewritten on every change. That keeps saving fast even for boards with many big images.
@@ -299,8 +299,6 @@ async function allOf(storeName, boardId) {
   });
 }
 
-// The cloud (src/cloud.js) wants to know when a picture is saved here.
-export const imageSaved = { tell: null };
 const saving = new Set();
 
 export const store = {
@@ -334,14 +332,12 @@ export const store = {
     for (const name of ['images', 'previews', 'sketches']) tx.objectStore(name).delete(imagesOf(id));
   }),
   // Images are kept exactly as they came in (full size, never re-compressed).
-  saveImage: (boardId, imageId, blob, { quiet = false } = {}) => {
+  saveImage: (boardId, imageId, blob) => {
     const work = (async () => {
-      if (!quiet) imageSaved.tell?.(boardId, imageId);
       await run(['images', 'previews'], 'readwrite', (tx) => {
         tx.objectStore('previews').delete(`${boardId}/${imageId}`);
         return tx.objectStore('images').put(blob, `${boardId}/${imageId}`);
       });
-      if (!quiet) await imageSaved.tell?.(boardId, imageId);
     })();
     saving.add(work);
     const done = () => saving.delete(work);
@@ -379,6 +375,11 @@ export const store = {
     const blobs = await run('fonts', 'readonly', (tx) => tx.objectStore('fonts').getAll());
     return names.map((name, i) => ({ name, blob: blobs[i] }));
   },
+
+  // Small notes the app keeps for itself (the last synced version of each board).
+  getState: (key) => run('state', 'readonly', (tx) => tx.objectStore('state').get(key)),
+  putState: (key, value) => run('state', 'readwrite', (tx) => tx.objectStore('state').put(value, key)),
+  dropState: (key) => run('state', 'readwrite', (tx) => tx.objectStore('state').delete(key)),
 
   saveThumb: (boardId, blob) => run('thumbs', 'readwrite', (tx) => tx.objectStore('thumbs').put(blob, boardId)),
   loadThumb: (boardId) => run('thumbs', 'readonly', (tx) => tx.objectStore('thumbs').get(boardId)),

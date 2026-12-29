@@ -10,15 +10,20 @@
 // Permission: "see and change only the files this app made" (drive.file). The app can't
 // see anything else in your Drive.
 //
-// Sync, every few minutes and when you come back to the tab:
+// Sync, a few seconds after a change, every 45 seconds, and when you come back to the tab:
 //   - boards changed here are sent up (only new images are uploaded)
-//   - boards changed on another device come down (only missing images are downloaded)
+//   - boards changed on another device come down (only missing images are downloaded),
+//     also on boards that are open
 //   - photos saved from the phone page ("incoming") are placed on their board
-// A board that's open on screen is only updated from Drive the next time it's opened,
-// so nothing changes under your hands. If a board changed in both places, the most
-// recent change wins.
+//
+// Nothing is overwritten. If a board changed in two places, the two are combined item by
+// item (src/merge.js), comparing each with the version both started from. For that we keep
+// the last version of each board seen in Drive (store.getState). Two computers can still
+// save at the very same moment, one on top of the other: every save says which saves it
+// had seen (`history`), so the one that was missed notices, and puts its changes back in.
 
 import { store } from './storage.js';
+import { split, combine, applyTo, renameIn, picturesOf } from './merge.js';
 
 // A board's files in Drive: its images, and its sketches' layers. `key` names the file in
 // Drive's list (an edited sketch is a new file each time it's saved: id@rev); `id` is where
@@ -213,17 +218,29 @@ async function inParallel(list, n, work) {
 const extOf = (type) => ({ 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' }[type] || 'png');
 const safeName = (s) => String(s || 'image').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 60) || 'image';
 
-// hooks: { beforeSync(), isOpen(boardId), queueForBoard(boardId, blob, name, sourceUrl),
-//          boardsChanged(), onStatus(state, detail) }
-let running = null;
+// One thing at a time for each board (opening it, or putting changes on it), in any tab.
+export const holdBoard = (id, fn) => navigator.locks.request(`melti-board-${id}`, fn);
+// Is it open in another tab? Then that tab looks after it.
+async function openElsewhere(id, hooks) {
+  if (hooks.isOpen(id)) return !hooks.mine(id);
+  return ((await navigator.locks.query()).held || []).some((l) => l.name === `melti-open-${id}`);
+}
+const canTouch = async (id, hooks) => !(await openElsewhere(id, hooks)) && (!hooks.isOpen(id) || hooks.ready(id));
+
+// hooks: see driveHooks in main.js.
+let running = null, again = false;
 export function sync(hooks) {
-  running ??= doSync(hooks).finally(() => { running = null; });
+  if (running) { again = true; return running; }
+  running = navigator.locks.request('melti-drive', { ifAvailable: true }, async (lock) => {
+    if (!lock) return;     // (another tab is doing it)
+    let n = 0;
+    do { again = false; await doSync(hooks); } while (again && ++n < 4);
+  }).finally(() => { running = null; });
   return running;
 }
 
 async function doSync(hooks) {
   if (!isConnected()) return;
-  hooks.onStatus('syncing');
   try {
     if (!(await token())) { hooks.onStatus('reconnect'); return; }
     await hooks.beforeSync?.();
@@ -253,63 +270,46 @@ async function doSync(hooks) {
       // Drive menu offers to remove it otherwise.
       if (!dataOf.get(folder.id) && !local && !gone.has(boardId)) { leftovers.push(folder); remote.delete(boardId); continue; }
       if (!local?.trashed && !gone.has(boardId)) continue;
+      // Saved in Drive after it was deleted here: brought back, or still in use, on another
+      // computer. Then it comes back here too.
+      const saved = Date.parse(dataOf.get(folder.id)?.modifiedTime) || 0;
+      const binned = local?.drive?.binned || 0;     // when its folder was put in Drive's bin
+      if (local?.trashed && !gone.has(boardId) && (saved > local.trashed || (binned && Date.now() - binned > 60000))) {
+        await store.updateBoard(boardId, (now) => { if (!now) return undefined; const { trashed, ...rest } = now; return { ...rest, drive: { ...rest.drive, binned: 0 } }; });
+        changed = true;
+        continue;
+      }
       remote.delete(boardId);
-      try { await trash(folder.id); gone.delete(boardId); } catch (err) { console.warn(`Drive: couldn't remove "${folder.name}"`, err); if (err.message === 'reconnect') throw err; }
+      try { await trash(folder.id); gone.delete(boardId); await noteBinned(boardId); } catch (err) { console.warn(`Drive: couldn't remove "${folder.name}"`, err); if (err.message === 'reconnect') throw err; }
     }
     save({ gone: [...gone].filter((id) => folders.some((f) => f.appProperties?.boardId === id)), boards: folders.filter((f) => remote.has(f.appProperties?.boardId)).map((f) => ({ id: f.appProperties?.boardId, name: f.name, folderId: f.id })) });
 
-    // 1. Boards on Drive: bring down what's newer there. Each board appears as soon as it's
-    //    in; smaller boards first, so the list fills up quickly. Images come several at once.
-    const toGet = [];
+    // 1. Boards on Drive: bring down what's new there, combining it with what changed here.
+    //    Each board appears as soon as it's in; smaller boards first.
+    const toGet = [], wait = new Set();
     for (const [boardId, folder] of remote) {
       if (!boardId) continue;
       const data = dataOf.get(folder.id);
-      if (!data || hooks.isOpen(boardId)) continue;
+      if (!data) continue;
       const local = await store.getBoard(boardId);
       const remoteTime = Date.parse(data.modifiedTime);
       if (local?.drive?.remoteTime >= remoteTime) continue;              // nothing new up there
-      if (local && touched(local) > (local.drive?.syncedAt || 0) && touched(local) > remoteTime) continue;  // ours is newer: sent up below
-      toGet.push({ boardId, folder, data, local, remoteTime });
+      if (!(await canTouch(boardId, hooks))) { wait.add(boardId); if (hooks.isOpen(boardId)) hooks.later(); continue; }   // (in a moment)
+      toGet.push({ boardId, folder, data, remoteTime });
     }
     toGet.sort((a, b) => (Number(a.data.size) || 0) - (Number(b.data.size) || 0));
-    let boardsDone = 0, imagesDone = 0, imagesTotal = 0;
-    const progress = () => hooks.onProgress?.(toGet.length ? `Getting your boards from Drive… ${boardsDone} of ${toGet.length}${imagesTotal ? ` · ${imagesDone} of ${imagesTotal} images` : ''}` : '');
+    if (toGet.length) hooks.onStatus('syncing');
+    const count = { boards: 0, of: toGet.length, images: 0, total: 0 };
+    const progress = () => hooks.onProgress?.(toGet.length && (toGet.length > 1 || count.total > 3) ? `Getting your boards from Drive… ${count.boards} of ${count.of}${count.total ? ` · ${count.images} of ${count.total} images` : ''}` : '');
     for (const job of toGet) {
-      const { boardId, folder, data, local, remoteTime } = job;
       try {
-        const parsed = JSON.parse(await (await download(data.id)).text());
-        const images = parsed.driveImages || {};
-        // What's missing here (or an older version of a sketch).
-        const localRev = new Map((local?.board?.items || []).map((i) => [i.id, i.sketch?.rev || 0]));
-        const missing = [];
-        for (const f of boardFiles(parsed.board)) {
-          if (!images[f.key]) continue;
-          const stale = f.itemId !== undefined && f.rev && localRev.get(f.itemId) !== f.rev;
-          if (stale || !(await store.loadImage(boardId, f.id).catch(() => null))) missing.push(f);
-        }
-        // A board removed from this computer stays that way: only its details are updated.
-        if (local?.offloaded) missing.length = 0;
-        imagesTotal += missing.length;
-        progress();
-        await inParallel(missing, 6, async (f) => {
-          try { await store.saveImage(boardId, f.id, await download(images[f.key])); } catch (err) { console.warn('Drive: image skipped', err); }
-          imagesDone++;
-          if (imagesDone % 5 === 0) progress();
-        });
-        const board = { ...(parsed.board || {}), incoming: local?.board?.incoming || [] };
-        await store.putBoard({
-          ...(local || { id: boardId, created: parsed.created || Date.now(), handle: null }),
-          name: parsed.name || folder.name, updated: parsed.updated || remoteTime, board,
-          group: parsed.group || '', look: parsed.look || local?.look, changed: parsed.changed || 0,
-          drive: { folderId: folder.id, dataId: data.id, images, remoteTime, syncedAt: Date.now() },
-        });
-        changed = true;
-        hooks.boardsChanged?.();       // show it on the home screen straight away
+        if (await pullBoard(job, hooks, count, progress)) { changed = true; hooks.boardsChanged?.(); } else { wait.add(job.boardId); hooks.later(); }
       } catch (err) {
-        console.warn(`Drive: couldn't get "${folder.name}"`, err);
+        console.warn(`Drive: couldn't get "${job.folder.name}"`, err);
+        wait.add(job.boardId);           // never send a board on top of one we couldn't read
         if (err.message === 'reconnect') throw err;
       }
-      boardsDone++;
+      count.boards++;
       progress();
     }
     hooks.onProgress?.('');
@@ -317,11 +317,27 @@ async function doSync(hooks) {
     // 2. Boards changed here: send them up.
     for (const rec of await store.listBoards()) {
       const d = rec.drive || {};
-      if (d.syncedAt && touched(rec) <= d.syncedAt && remote.has(rec.id)) continue;
+      if (wait.has(rec.id)) continue;
+      const here = remote.has(rec.id);
+      if (d.syncedAt && touched(rec) <= d.syncedAt && here) continue;
       // Removed from this computer, and its Drive folder is gone too: nothing to send.
-      if (rec.offloaded && !remote.has(rec.id)) continue;
+      if (rec.offloaded && !here) continue;
+      if (!(await canTouch(rec.id, hooks))) continue;
       const fresh = await store.getBoard(rec.id);   // the latest, in case it was just saved
       let folder = remote.get(rec.id);
+      if (!folder && d.folderId) {
+        // It was in Drive and isn't any more: deleted on another computer? Then it goes to the
+        // trash here too (unless it changed here since: then it's sent up afresh).
+        const was = await json(`${API}/files/${d.folderId}?fields=id,name,trashed`).catch((err) => { if (/said 404/.test(err.message)) return null; throw err; });
+        if (was && !was.trashed) folder = was;
+        else if (was && touched(rec) <= (d.syncedAt || 0) && !hooks.isOpen(rec.id)) {
+          await store.updateBoard(rec.id, (now) => now && { ...now, trashed: Date.now(), drive: { ...now.drive, binned: Date.now() } });
+          changed = true;
+          continue;
+        } else if (was) {
+          folder = await patch(d.folderId, { trashed: false });     // brought back: its folder too
+        } else { delete fresh.drive; await store.dropState(`drive:${rec.id}`); }
+      }
       if (!folder) {
         // An unfinished upload of this same board is waiting in Drive: carry on with it.
         const i = leftovers.findIndex((l) => l.name === safeName(fresh.name));
@@ -338,9 +354,11 @@ async function doSync(hooks) {
           fresh.drive = { ...(fresh.drive || {}), images };
         }
       }
-      await pushBoard(fresh, root, folder, dataOf);
+      hooks.onStatus('syncing');
+      await pushBoard(fresh, root, folder, dataOf, hooks);
       changed = true;
     }
+    hooks.onProgress?.('');
 
     // 3. Photos saved from the phone page: put them on their boards.
     for (const f of incoming) {
@@ -357,45 +375,207 @@ async function doSync(hooks) {
     save({ lastError: '', leftovers: leftovers.map((f) => ({ id: f.id, name: f.name })) });
     hooks.onStatus('synced');
   } catch (err) {
+    hooks.onProgress?.('');
     console.warn('Drive sync', err);
     save({ lastError: err.message, lastErrorAt: Date.now() });
     hooks.onStatus(err.message === 'reconnect' ? 'reconnect' : 'error', err.message);
   }
 }
 
+// Where each of a board's pictures is in Drive, by the name it's kept under here.
+const places = (board, images) => { const out = new Map(); for (const f of boardFiles(board)) if (images?.[f.key]) out.set(String(f.id), images[f.key]); return out; };
+const NONE = new Map();
+// A version of a board as the starting point for comparing.
+function baseOf(version) {
+  const at = places(version.record.board, version.images);
+  return new Map([...split(version.record, NONE, (k) => at.get(k)).things].map(([key, data]) => [key, { rev: 1, data }]));
+}
+// Only what's shared: the order on the home screen and the trash are each computer's own.
+const shared = ({ id, name, group, look, created, board }) => ({ id, name, group, look, created, board });
+
+// Bring one board down. Returns false if it has to wait.
+async function pullBoard({ boardId: id, folder, data, remoteTime }, hooks, count, progress) {
+  const parsed = JSON.parse(await (await download(data.id)).text());
+  const images = parsed.driveImages || {};
+  const theirs = { record: { id, name: parsed.name || folder.name, group: parsed.group || '', look: parsed.look, created: parsed.created, board: parsed.board || {} }, images, write: parsed.write || null, history: parsed.history || [] };
+  const seen = await store.getState(`drive:${id}`);
+  const first = await store.getBoard(id);
+  // The version both sides started from: the last one we know of that they had seen too.
+  const saw = (v) => !!v?.write && (theirs.write === v.write || theirs.history.includes(v.write));
+  const start = !seen ? null : !parsed.write || saw(seen) ? seen : saw(seen.prev) ? seen.prev : null;
+  const missedOurs = !!seen && !!parsed.write && !saw(seen);
+  const base = start ? baseOf(start) : NONE;
+  const at = places(theirs.record.board, images);
+  const { things: want } = split(theirs.record, base, (k) => at.get(k));
+  const stamp = Math.max(parsed.updated || 0, parsed.changed || 0) || remoteTime;
+  // What changed there since a version.
+  const rowsSince = (from) => {
+    const { things, held } = split(theirs.record, from, (k) => at.get(k));
+    return [
+      ...[...things].map(([key, data]) => ({ key, rev: 2, data, stamp })),
+      // (Their pictures still being uploaded aren't "deleted".)
+      ...[...from.keys()].filter((key) => !things.has(key) && !held.includes(key)).map((key) => ({ key, rev: 2, data: null, stamp })),
+    ];
+  };
+
+  const numbers = new Map(), newId = (key) => { if (!numbers.has(key)) numbers.set(key, hooks.newId()); return numbers.get(key); };
+  const live = hooks.isOpen(id);
+  const here = await store.imageKeys(id);
+  // Put theirs together with a version of ours.
+  const together = (record) => {
+    const ours = places(record.board, record.drive?.images);
+    const hashOf = (k) => ours.get(k) || (here.has(k) ? `new:${k}` : undefined);
+    const changedHere = missedOurs || touched(record) > (record.drive?.syncedAt || 0);
+    if (changedHere) {
+      const mine = split(shared(record), base, hashOf);
+      return { ours, mine, changedHere, result: combine(mine.things, touched(record), base, rowsSince(base), newId) };
+    }
+    // Not changed here, and they had seen everything of ours: it becomes theirs, as it is.
+    const mine = split(shared(record), NONE, hashOf), from = new Map([...mine.things].map(([key, data]) => [key, { rev: 1, data }]));
+    return { ours, mine, changedHere, result: combine(mine.things, 0, from, rowsSince(from), newId) };
+  };
+
+  // First the pictures, so the board is complete when it changes.
+  const now = live ? hooks.describe(id) : first || hooks.newRecord(id);
+  const plan = together(now);
+  const got = new Map();
+  for (const [k, to] of plan.result.renamed) {        // a picture that gets a new number moves along
+    const blob = k.startsWith('image:') && await store.loadImage(id, k.slice(6));
+    if (!blob) continue;
+    await store.saveImage(id, to, blob);
+    if (live) got.set(String(to), { blob, bitmap: await hooks.decode(blob, '') });
+  }
+  const renamed = new Set([...plan.result.renamed.values()].map(String));
+  const need = [];
+  for (const [key, d] of plan.result.set) {
+    if (renamed.has(key.slice(6))) continue;
+    for (const p of picturesOf(key, d)) {
+      const have = here.has(p.key) && plan.ours.get(p.key) === p.hash, main = p.key === key.slice(6);
+      if (!have) need.push({ ...p, name: d.name, main });
+      else if (live && main && !hooks.shows(id, p.key)) got.set(p.key, { blob: await store.loadImage(id, p.key), bitmap: null, name: d.name });
+    }
+  }
+  // Also any picture that should be here and isn't (a download that was cut short).
+  if (!live) for (const [key, d] of want) for (const p of picturesOf(key, d)) if (!here.has(p.key) && !need.some((n) => n.key === p.key)) need.push({ ...p, main: false });
+  if (first?.offloaded) need.length = 0;     // (a board removed from this computer stays that way)
+  count.total += need.length;
+  progress();
+  await inParallel(need, 6, async (p) => {
+    try {
+      const blob = await download(p.hash);
+      await store.saveImage(id, p.key, blob);
+      if (live && p.main) got.set(p.key, { blob, bitmap: null, name: p.name });
+    } catch (err) { if (err.message === 'reconnect' || err instanceof TypeError) throw err; console.warn('Drive: image skipped', err); }
+    count.images++;
+    if (count.images % 5 === 0) progress();
+  });
+  for (const g of got.values()) g.bitmap ??= g.blob && await hooks.decode(g.blob, g.name || '');
+
+  // Then the board, in one step. (Compared again with how it is this instant.)
+  let done = false;
+  await holdBoard(id, async () => {
+    if (hooks.isOpen(id) !== live || (live && !hooks.ready(id))) return;
+    const finish = (record, t) => {
+      const updated = Math.max(record.updated || 0, parsed.updated || 0), changed = Math.max(record.changed || 0, parsed.changed || 0);
+      const top = Math.max(updated, changed);
+      return { updated, changed, drive: { folderId: folder.id, dataId: data.id, images: { ...(record.drive?.images || {}), ...images }, remoteTime, syncedAt: t.changedHere ? 0 : top } };
+    };
+    if (live) {
+      const record = hooks.describe(id), t = together(record);
+      renameIn(hooks.model(id), t.result.renamed);
+      hooks.applyLive(id, t.result, t.mine.things, got, stamp);
+      const next = finish(record, t);
+      await hooks.save(id, next);
+    } else {
+      await store.updateBoard(id, (stored) => {
+        const record = stored || hooks.newRecord(id), t = together(record);
+        const next = applyTo(record, t.mine.things, t.result);
+        for (const k of ['order', 'trashed']) if (record[k] !== undefined) next[k] = record[k];
+        next.board.incoming = record.board?.incoming || [];
+        return { ...next, ...finish(record, t) };
+      });
+    }
+    await store.putState(`drive:${id}`, theirs);
+    done = true;
+  });
+  return done;
+}
+
+const writeId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
 // Send one board up: its folder (renamed if needed), new images, then board.json.
-async function pushBoard(rec, root, folder, dataOf) {
-  const d = { images: {}, ...(rec.drive || {}) };
+async function pushBoard(rec, root, folder, dataOf, hooks) {
+  const id = rec.id;
+  const d = { images: {}, ...(rec.drive || {}), binned: 0 };
   if (!folder) {
-    folder = await createFolder(safeName(rec.name), root, { refboard: 'board', boardId: rec.id });
+    folder = await createFolder(safeName(rec.name), root, { refboard: 'board', boardId: id });
+    delete d.dataId;
   } else if (folder.name !== safeName(rec.name)) {
     await patch(folder.id, { name: safeName(rec.name) });
   }
   d.folderId = folder.id;
-  const files = boardFiles(rec.board);
-  const keep = new Set(files.map((f) => f.key));
-  for (const f of files) {
-    if (d.images[f.key]) continue;
-    const blob = await store.loadImage(rec.id, f.id).catch(() => null);
-    if (!blob) continue;
-    const up = await upload(blob, { name: `${safeName(String(f.name || 'image').replace(/\.[a-z0-9]{2,4}$/i, ''))}-${safeName(f.key)}.${extOf(blob.type)}`, parents: [folder.id], appProperties: { refboard: 'image', itemId: f.key } });
-    d.images[f.key] = up.id;
+  // Note where things are, without touching anything else that may have changed meanwhile.
+  const remember = async (more = {}) => {
+    const drive = { ...d, ...more, images: { ...d.images } };
+    driveUpdated(id, drive);
+    await store.updateBoard(id, (now) => now && { ...now, drive });
+  };
+  await remember({ syncedAt: 0 });
+
+  // New images, several at once. What's sent is noted as it goes, so if Melti is closed
+  // halfway it carries on from there.
+  const sendImages = async (board) => {
+    const todo = boardFiles(board).filter((f) => !d.images[f.key]);
+    let n = 0;
+    await inParallel(todo, 4, async (f) => {
+      const blob = await store.loadImage(id, f.id).catch(() => null);
+      if (blob) {
+        const up = await upload(blob, { name: `${safeName(String(f.name || 'image').replace(/\.[a-z0-9]{2,4}$/i, ''))}-${safeName(f.key)}.${extOf(blob.type)}`, parents: [folder.id], appProperties: { refboard: 'image', itemId: f.key } });
+        d.images[f.key] = up.id;
+      }
+      n++;
+      if (todo.length > 3) hooks.onProgress?.(`Sending “${rec.name}” to Drive… ${n} of ${todo.length} images`);
+      if (n % 12 === 0) await remember({ syncedAt: 0 });
+    });
+    if (todo.length) await remember({ syncedAt: 0 });
+  };
+  await sendImages(rec.board);
+  // The board as it is now: it may have changed while the images were going up.
+  if (hooks.isOpen(id)) await hooks.beforeSync?.();
+  const latest = await store.getBoard(id);
+  if (!latest) return;
+  await sendImages(latest.board);
+
+  // Someone else saved it meanwhile? Then get theirs first, and combine.
+  const dataId = d.dataId || dataOf.get(folder.id)?.id;
+  if (dataId) {
+    const there = await json(`${API}/files/${dataId}?fields=modifiedTime`);
+    if (Date.parse(there.modifiedTime) > (d.remoteTime || 0)) { again = true; return; }
+  }
+  const seen = await store.getState(`drive:${id}`);
+  const write = writeId(), history = seen?.write ? [...(seen.history || []), seen.write].slice(-60) : [];
+  const { incoming, ...board } = latest.board || {};
+  const images = Object.fromEntries(boardFiles(board).filter((f) => d.images[f.key]).map((f) => [f.key, d.images[f.key]]));
+  const payload = new Blob([JSON.stringify({ name: latest.name, created: latest.created, updated: latest.updated, changed: latest.changed || 0, group: latest.group || '', look: latest.look, board, driveImages: images, write, history })], { type: 'application/json' });
+  // Written down before sending: if the answer never arrives, we still know it was ours.
+  const { prev, ...before } = seen || {};
+  await store.putState(`drive:${id}`, { record: shared({ ...latest, board }), images, write, history, prev: seen ? before : null });
+  let res;
+  try {
+    res = dataId ? await replace(dataId, payload) : await upload(payload, { name: 'board.json', parents: [folder.id], appProperties: { refboard: 'data' } });
+  } catch (err) {
+    if (!(err instanceof TypeError)) { if (seen) await store.putState(`drive:${id}`, seen); else await store.dropState(`drive:${id}`); }
+    throw err;
   }
   // Images removed from the board go to Drive's bin (recoverable for 30 days).
-  for (const [itemId, fileId] of Object.entries(d.images)) {
-    if (!keep.has(String(itemId))) { await trash(fileId).catch(() => {}); delete d.images[itemId]; }
+  for (const [key, fileId] of Object.entries(d.images)) {
+    if (!images[key]) { await trash(fileId).catch(() => {}); delete d.images[key]; }
   }
-  const { incoming, ...board } = rec.board || {};
-  const payload = new Blob([JSON.stringify({ name: rec.name, created: rec.created, updated: rec.updated, changed: rec.changed || 0, group: rec.group || '', look: rec.look, board, driveImages: d.images })], { type: 'application/json' });
-  const dataId = d.dataId || dataOf.get(folder.id)?.id;
-  const res = dataId ? await replace(dataId, payload) : await upload(payload, { name: 'board.json', parents: [folder.id], appProperties: { refboard: 'data' } });
   d.dataId = res.id;
   d.remoteTime = Date.parse(res.modifiedTime) || Date.now();
-  d.syncedAt = Date.now();
-  // Write the Drive details back without touching anything else that may have changed.
-  const latest = await store.getBoard(rec.id);
-  if (latest) await store.putBoard({ ...latest, drive: d });
-  driveUpdated(rec.id, d);
+  // Up to here it's sent. (Not "now": anything changed in the last seconds goes next time.)
+  d.syncedAt = touched(latest);
+  await remember();
 }
 
 // ---------- Boards kept only in Drive ----------
@@ -445,14 +625,17 @@ export async function removeLeftover(folderId) {
 // A board was deleted for good here: remember it, so its Drive folder is removed at the
 // next sync and it's never downloaded again.
 export function markGone(boardId) {
+  store.dropState(`drive:${boardId}`).catch(() => {});
   if (!isConnected()) return;
   save({ gone: [...new Set([...(load().gone || []), boardId])] });
 }
 
+const noteBinned = (id) => store.updateBoard(id, (now) => (now?.trashed ? { ...now, drive: { ...now.drive, binned: Date.now() } } : undefined));
+
 // A board was deleted here: send its Drive folder to the bin too.
 export async function removeBoard(rec) {
   if (!isConnected() || !rec?.drive?.folderId) return;
-  try { await trash(rec.drive.folderId); } catch (err) { console.warn('Drive: could not remove folder', err); }
+  try { await trash(rec.drive.folderId); await noteBinned(rec.id); } catch (err) { console.warn('Drive: could not remove folder', err); }
 }
 
 // ---------- The phone page: save photos to a board's folder ----------
